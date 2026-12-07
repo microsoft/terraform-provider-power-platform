@@ -1,0 +1,6 @@
+{
+  "scope": { "environmentId": "00000000-0000-0000-0000-000000000001" },
+  "entitlementAllocationsAvailable": [
+    { "entitlementId": "MCSMessages", "availableQuantity": 1000, "unit": "Messages" }
+  ]
+}
