@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 	"github.com/microsoft/terraform-provider-power-platform/internal/api"
@@ -24,6 +25,29 @@ func NewLicensingClient(apiClient *api.Client) Client {
 
 type Client struct {
 	Api *api.Client
+}
+
+// Locks are process-wide because Terraform creates a separate client for each configured resource.
+// The allocationsV2 endpoint replaces the complete environment record, so every read-modify-write
+// transaction for one environment must share the same lock even when it uses a different client.
+var copilotCreditsAllocationLocks = struct {
+	sync.Mutex
+	byEnvironment map[string]*sync.Mutex
+}{byEnvironment: map[string]*sync.Mutex{}}
+
+func lockCopilotCreditsAllocation(environmentId string) func() {
+	key := strings.ToLower(environmentId)
+
+	copilotCreditsAllocationLocks.Lock()
+	environmentLock := copilotCreditsAllocationLocks.byEnvironment[key]
+	if environmentLock == nil {
+		environmentLock = &sync.Mutex{}
+		copilotCreditsAllocationLocks.byEnvironment[key] = environmentLock
+	}
+	copilotCreditsAllocationLocks.Unlock()
+
+	environmentLock.Lock()
+	return environmentLock.Unlock
 }
 
 func (client *Client) GetBillingPolicies(ctx context.Context) ([]BillingPolicyDto, error) {
@@ -299,6 +323,9 @@ func (client *Client) GetCopilotCreditsAvailability(ctx context.Context, environ
 }
 
 func (client *Client) SetCopilotCreditsAllocation(ctx context.Context, environmentId string, allocation CopilotCreditsCurrencyAllocationDto) error {
+	unlock := lockCopilotCreditsAllocation(environmentId)
+	defer unlock()
+
 	allocations, err := client.GetCopilotCreditsAllocationByEnvironment(ctx, environmentId)
 	if err != nil {
 		return err
@@ -332,6 +359,9 @@ func (client *Client) SetCopilotCreditsAllocation(ctx context.Context, environme
 }
 
 func (client *Client) ResetCopilotCreditsAllocation(ctx context.Context, environmentId, entitlementId string) error {
+	unlock := lockCopilotCreditsAllocation(environmentId)
+	defer unlock()
+
 	allocations, err := client.GetCopilotCreditsAllocationByEnvironment(ctx, environmentId)
 	if err != nil {
 		return err
