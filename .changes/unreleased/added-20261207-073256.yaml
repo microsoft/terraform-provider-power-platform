@@ -1,0 +1,5 @@
+kind: added
+body: add the powerplatform_copilot_credits_allocation resource and data source for environment capacity allocations
+time: 2026-12-07T07:32:56.327267674Z
+custom:
+    Issue: "1345"

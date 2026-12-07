@@ -55,3 +55,48 @@ type BillingPolicyEnvironmentsDto struct {
 type BillingPolicyEnvironmentsArrayResponseDto struct {
 	Value []BillingPolicyEnvironmentsDto `json:"value"`
 }
+
+type CopilotCreditsAllocationScopeDto struct {
+	EnvironmentId string `json:"environmentId"`
+}
+
+type CopilotCreditsAllocationDto struct {
+	Quantity int64 `json:"quantity"`
+}
+
+type CopilotCreditsEnforcementRuleDto struct {
+	RuleType string `json:"ruleType"`
+	Enabled  bool   `json:"enabled"`
+}
+
+type CopilotCreditsEntitlementAllocationDto struct {
+	EntitlementId    string                             `json:"entitlementId"`
+	Allocation       CopilotCreditsAllocationDto        `json:"allocation"`
+	EnforcementRules []CopilotCreditsEnforcementRuleDto `json:"enforcementRules"`
+}
+
+type CopilotCreditsAllocationPutDto struct {
+	Scope                 CopilotCreditsAllocationScopeDto         `json:"scope"`
+	AllocatedEntitlements []CopilotCreditsEntitlementAllocationDto `json:"allocatedEntitlements"`
+}
+
+type CopilotCreditsAllocationByEnvironmentDto struct {
+	EnvironmentId       string                                `json:"environmentId"`
+	CurrencyAllocations []CopilotCreditsCurrencyAllocationDto `json:"currencyAllocations"`
+}
+
+type CopilotCreditsCurrencyAllocationDto struct {
+	Allocated        int64                              `json:"allocated"`
+	CurrencyType     string                             `json:"currencyType"`
+	EnforcementRules []CopilotCreditsEnforcementRuleDto `json:"enforcementRules"`
+}
+
+type CopilotCreditsAvailabilityDto struct {
+	EntitlementAllocationsAvailable []CopilotCreditsEntitlementAvailabilityDto `json:"entitlementAllocationsAvailable"`
+}
+
+type CopilotCreditsEntitlementAvailabilityDto struct {
+	EntitlementId     string  `json:"entitlementId"`
+	AvailableQuantity float64 `json:"availableQuantity"`
+	Unit              string  `json:"unit"`
+}

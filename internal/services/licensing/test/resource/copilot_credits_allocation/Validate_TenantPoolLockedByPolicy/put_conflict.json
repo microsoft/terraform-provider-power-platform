@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "TenantPoolLockedByPolicy",
+    "message": "The tenant pool allocation setting is governed by a published environment group rule."
+  }
+}
