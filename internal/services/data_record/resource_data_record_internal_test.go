@@ -33,6 +33,7 @@ func TestUnitDataRecordResource_ModifyPlan_PrimaryIdColumn(t *testing.T) {
 		recordId           string
 		priorColumns       map[string]attr.Value
 		plannedColumns     map[string]attr.Value
+		plannedAsMap       bool
 		wantReplace        bool
 		wantEntityDefCalls int
 	}{
@@ -73,6 +74,22 @@ func TestUnitDataRecordResource_ModifyPlan_PrimaryIdColumn(t *testing.T) {
 			wantEntityDefCalls: 1,
 		},
 		{
+			name:               "a typed map setting the primary id to another guid replaces the record",
+			priorColumns:       map[string]attr.Value{"firstname": types.StringValue("John")},
+			plannedColumns:     map[string]attr.Value{"firstname": types.StringValue("John"), "contactid": types.StringValue(modifyPlanTestOtherRecordId)},
+			plannedAsMap:       true,
+			wantReplace:        true,
+			wantEntityDefCalls: 1,
+		},
+		{
+			name:               "a typed map keeping the record's own id updates in place",
+			priorColumns:       map[string]attr.Value{"firstname": types.StringValue("John")},
+			plannedColumns:     map[string]attr.Value{"firstname": types.StringValue("Jane"), "contactid": types.StringValue(modifyPlanTestRecordId)},
+			plannedAsMap:       true,
+			wantReplace:        false,
+			wantEntityDefCalls: 0,
+		},
+		{
 			name:               "ordinary column changes update in place without a lookup",
 			priorColumns:       map[string]attr.Value{"firstname": types.StringValue("John")},
 			plannedColumns:     map[string]attr.Value{"firstname": types.StringValue("Jane"), "annualincome": types.Float64Value(1234.56)},
@@ -93,7 +110,7 @@ func TestUnitDataRecordResource_ModifyPlan_PrimaryIdColumn(t *testing.T) {
 			}
 
 			r := newModifyPlanTestResource()
-			resp := runModifyPlan(t, r, recordId, test.priorColumns, test.plannedColumns)
+			resp := runModifyPlan(t, r, recordId, test.priorColumns, test.plannedColumns, test.plannedAsMap)
 
 			require.False(t, resp.Diagnostics.HasError(), "unexpected diagnostics: %v", resp.Diagnostics)
 			if test.wantReplace {
@@ -142,7 +159,7 @@ func registerModifyPlanTestResponders() *int {
 	return &entityDefCalls
 }
 
-func runModifyPlan(t *testing.T, r *DataRecordResource, recordId string, priorColumns, plannedColumns map[string]attr.Value) *resource.ModifyPlanResponse {
+func runModifyPlan(t *testing.T, r *DataRecordResource, recordId string, priorColumns, plannedColumns map[string]attr.Value, plannedAsMap bool) *resource.ModifyPlanResponse {
 	t.Helper()
 	ctx := context.Background()
 
@@ -152,10 +169,10 @@ func runModifyPlan(t *testing.T, r *DataRecordResource, recordId string, priorCo
 	s := schemaResp.Schema
 
 	state := tfsdk.State{Schema: s, Raw: tftypes.NewValue(s.Type().TerraformType(ctx), nil)}
-	require.False(t, state.Set(ctx, modifyPlanTestModel(types.StringValue(recordId), priorColumns)).HasError())
+	require.False(t, state.Set(ctx, modifyPlanTestModel(types.StringValue(recordId), priorColumns, false)).HasError())
 
 	plan := tfsdk.Plan{Schema: s, Raw: tftypes.NewValue(s.Type().TerraformType(ctx), nil)}
-	require.False(t, plan.Set(ctx, modifyPlanTestModel(types.StringValue(recordId), plannedColumns)).HasError())
+	require.False(t, plan.Set(ctx, modifyPlanTestModel(types.StringValue(recordId), plannedColumns, plannedAsMap)).HasError())
 
 	resp := &resource.ModifyPlanResponse{Plan: plan}
 	modifier, ok := resource.Resource(r).(resource.ResourceWithModifyPlan)
@@ -164,10 +181,16 @@ func runModifyPlan(t *testing.T, r *DataRecordResource, recordId string, priorCo
 	return resp
 }
 
-func modifyPlanTestModel(id types.String, columns map[string]attr.Value) *DataRecordResourceModel {
+// modifyPlanTestModel builds a record whose columns are an object or, with asMap, a map(string)
+// as a map(string) variable or tomap(...) produces.
+func modifyPlanTestModel(id types.String, columns map[string]attr.Value, asMap bool) *DataRecordResourceModel {
 	columnTypes := make(map[string]attr.Type, len(columns))
 	for key, value := range columns {
 		columnTypes[key] = value.Type(context.Background())
+	}
+	columnsValue := types.DynamicValue(types.ObjectValueMust(columnTypes, columns))
+	if asMap {
+		columnsValue = types.DynamicValue(types.MapValueMust(types.StringType, columns))
 	}
 
 	return &DataRecordResourceModel{
@@ -182,6 +205,6 @@ func modifyPlanTestModel(id types.String, columns map[string]attr.Value) *DataRe
 		Id:                          id,
 		EnvironmentId:               types.StringValue(modifyPlanTestEnvironmentId),
 		TableLogicalName:            types.StringValue("contact"),
-		Columns:                     types.DynamicValue(types.ObjectValueMust(columnTypes, columns)),
+		Columns:                     columnsValue,
 	}
 }

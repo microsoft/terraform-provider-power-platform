@@ -153,14 +153,14 @@ func (r *DataRecordResource) ModifyPlan(ctx context.Context, req resource.Modify
 	if plan.Columns.IsNull() || plan.Columns.IsUnknown() || plan.Columns.IsUnderlyingValueUnknown() {
 		return
 	}
-	columns, ok := plan.Columns.UnderlyingValue().(basetypes.ObjectValue)
+	columns, ok := plannedColumnValues(plan.Columns)
 	if !ok {
 		return
 	}
 
 	// Look up the table's primary id column only when a column could point at another row,
 	// so plans for ordinary column changes make no extra request.
-	if !hasPossibleOtherRecordId(columns.Attributes(), state.Id.ValueString()) {
+	if !hasPossibleOtherRecordId(columns, state.Id.ValueString()) {
 		return
 	}
 
@@ -170,13 +170,26 @@ func (r *DataRecordResource) ModifyPlan(ctx context.Context, req resource.Modify
 		return
 	}
 
-	primaryIdValue, ok := columns.Attributes()[entityDefinition.PrimaryIDAttribute]
+	primaryIdValue, ok := columns[entityDefinition.PrimaryIDAttribute]
 	if !ok || !primaryIdChangesRecord(primaryIdValue, state.Id.ValueString()) {
 		return
 	}
 
 	tflog.Debug(ctx, fmt.Sprintf("Column %s no longer matches the record id %s, planning a replacement", entityDefinition.PrimaryIDAttribute, state.Id.ValueString()))
 	resp.RequiresReplace = append(resp.RequiresReplace, path.Root("columns"))
+}
+
+// plannedColumnValues returns the planned columns by name. `columns` is usually an object, but a
+// typed map such as a map(string) variable or tomap(...) arrives as a map.
+func plannedColumnValues(columns types.Dynamic) (map[string]attr.Value, bool) {
+	switch value := columns.UnderlyingValue().(type) {
+	case basetypes.ObjectValue:
+		return value.Attributes(), true
+	case basetypes.MapValue:
+		return value.Elements(), true
+	default:
+		return nil, false
+	}
 }
 
 // hasPossibleOtherRecordId reports whether any column is unknown or holds a GUID other than recordId.
