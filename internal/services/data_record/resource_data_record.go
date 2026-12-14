@@ -36,6 +36,10 @@ const nullDynamicValue = "<null>"
 // Import id format: <environment_id>/<table_logical_name>(<data_record_id>).
 var importIdRegex = regexp.MustCompile(`^([^/]+)/([^/()]+)\(([^/()]+)\)$`)
 
+var guidRegex = regexp.MustCompile(helpers.GuidRegex)
+
+var _ resource.ResourceWithModifyPlan = &DataRecordResource{}
+
 func NewDataRecordResource() resource.Resource {
 	return &DataRecordResource{
 		TypeInfo: helpers.TypeInfo{
@@ -117,6 +121,96 @@ func (r *DataRecordResource) Schema(ctx context.Context, req resource.SchemaRequ
 			},
 		},
 	}
+}
+
+// ModifyPlan plans a replacement when `columns` sets the table's primary id column to a different
+// GUID than the record in state. The record's id cannot be changed in place: the update would
+// write to a different row (creating it if it does not exist), the provider would then report
+// that `id` changed after apply, and the original row would be left behind.
+func (r *DataRecordResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	ctx, exitContext := helpers.EnterRequestContext(ctx, r.TypeInfo, req)
+	defer exitContext()
+
+	// Only an in-place update of an existing record can point it at a different row.
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() || r.DataRecordClient.Api == nil {
+		return
+	}
+
+	var plan, state DataRecordResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	if state.Id.IsNull() || state.Id.IsUnknown() || state.Id.ValueString() == "" {
+		return
+	}
+	// A change of environment or table already replaces the resource.
+	if !plan.EnvironmentId.Equal(state.EnvironmentId) || !plan.TableLogicalName.Equal(state.TableLogicalName) {
+		return
+	}
+	if plan.Columns.IsNull() || plan.Columns.IsUnknown() || plan.Columns.IsUnderlyingValueUnknown() {
+		return
+	}
+	columns, ok := plan.Columns.UnderlyingValue().(basetypes.ObjectValue)
+	if !ok {
+		return
+	}
+
+	// Look up the table's primary id column only when a column could point at another row,
+	// so plans for ordinary column changes make no extra request.
+	if !hasPossibleOtherRecordId(columns.Attributes(), state.Id.ValueString()) {
+		return
+	}
+
+	entityDefinition, err := getEntityDefinition(ctx, &r.DataRecordClient, plan.EnvironmentId.ValueString(), plan.TableLogicalName.ValueString())
+	if err != nil {
+		resp.Diagnostics.AddError(fmt.Sprintf("Client error when getting entity definition for %s", r.FullTypeName()), err.Error())
+		return
+	}
+
+	primaryIdValue, ok := columns.Attributes()[entityDefinition.PrimaryIDAttribute]
+	if !ok || !primaryIdChangesRecord(primaryIdValue, state.Id.ValueString()) {
+		return
+	}
+
+	tflog.Debug(ctx, fmt.Sprintf("Column %s no longer matches the record id %s, planning a replacement", entityDefinition.PrimaryIDAttribute, state.Id.ValueString()))
+	resp.RequiresReplace = append(resp.RequiresReplace, path.Root("columns"))
+}
+
+// hasPossibleOtherRecordId reports whether any column is unknown or holds a GUID other than recordId.
+func hasPossibleOtherRecordId(columns map[string]attr.Value, recordId string) bool {
+	for _, value := range columns {
+		if value.IsUnknown() {
+			return true
+		}
+		if stringValue, ok := value.(basetypes.StringValue); ok && guidRegex.MatchString(strings.Trim(stringValue.ValueString(), "{}")) && !sameRecordId(stringValue.ValueString(), recordId) {
+			return true
+		}
+	}
+	return false
+}
+
+// primaryIdChangesRecord reports whether the primary id column's planned value points at a row other
+// than recordId. As with stringplanmodifier.RequiresReplace, a value not known until apply counts as a change.
+func primaryIdChangesRecord(value attr.Value, recordId string) bool {
+	if value.IsNull() {
+		return false
+	}
+	if value.IsUnknown() {
+		return true
+	}
+	stringValue, ok := value.(basetypes.StringValue)
+	if !ok {
+		return false
+	}
+	return !sameRecordId(stringValue.ValueString(), recordId)
+}
+
+// sameRecordId compares two Dataverse record ids, ignoring letter case and surrounding braces.
+func sameRecordId(a, b string) bool {
+	return strings.EqualFold(strings.Trim(a, "{}"), strings.Trim(b, "{}"))
 }
 
 func (r *DataRecordResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
