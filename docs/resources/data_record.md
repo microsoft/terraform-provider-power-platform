@@ -14,6 +14,10 @@ Data Record is a special type of a resources, that allows creation of any type D
 
 - [WebAPI overview - Power Platform | Microsoft Learn](https://learn.microsoft.com/en-us/power-apps/developer/data-platform/webapi/overview)
 
+## Setting the record's id
+
+To give a row a specific id, set the table's primary id column (for example `contactid` for `contact`) in `columns`. A row's id cannot change, so setting that column to a different GUID than the row Terraform already manages, or adding it to an existing resource, deletes that row and creates a new one with the given id.
+
 ## Lookup (relationship) columns
 
 A lookup column is set by nesting a `table_logical_name` / `data_record_id` object under the column name. The provider turns that into an OData `@odata.bind` binding, using **the attribute name exactly as you wrote it**.
