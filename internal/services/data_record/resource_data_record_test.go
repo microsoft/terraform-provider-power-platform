@@ -270,6 +270,30 @@ func relationshipColumnsConfig(columns string) string {
 	`, columns)
 }
 
+func serveRelatedContacts(ids ...string) func() {
+	return func() {
+		rows := make([]map[string]string, 0, len(ids))
+		for _, id := range ids {
+			rows = append(rows, map[string]string{"contactid": id})
+		}
+		httpmock.RegisterResponder("GET", accountReadURL+"/contact_customer_accounts?$select=createdon",
+			httpmock.NewJsonResponderOrPanic(http.StatusOK, map[string]any{"value": rows}))
+	}
+}
+
+func relationshipDriftStep(ids ...string) resource.TestStep {
+	const address = "powerplatform_data_record.account"
+	return resource.TestStep{
+		PreConfig:          serveRelatedContacts(ids...),
+		RefreshState:       true,
+		ExpectNonEmptyPlan: true,
+		Check:              resource.TestCheckResourceAttr(address, "columns.contact_customer_accounts.#", fmt.Sprint(len(ids))),
+		RefreshPlanChecks: resource.RefreshPlanChecks{
+			PostRefresh: []plancheck.PlanCheck{plancheck.ExpectResourceAction(address, plancheck.ResourceActionUpdate)},
+		},
+	}
+}
+
 func TestUnitDataRecordResource_RelationshipColumns(t *testing.T) {
 	const lookup = `{ table_logical_name = "contact", data_record_id = "00000000-0000-0000-0000-000000000010" }`
 	for _, tc := range []struct{ name, columns string }{
@@ -286,10 +310,13 @@ func TestUnitDataRecordResource_RelationshipColumns(t *testing.T) {
 			resource.Test(t, resource.TestCase{
 				IsUnitTest:               true,
 				ProtoV6ProviderFactories: mocks.TestUnitTestProtoV6ProviderFactories,
-				Steps: []resource.TestStep{{
-					Config: relationshipColumnsConfig(tc.columns),
-					Check:  resource.TestCheckResourceAttr("powerplatform_data_record.account", "columns.contact_customer_accounts.#", "1"),
-				}},
+				Steps: []resource.TestStep{
+					{
+						Config: relationshipColumnsConfig(tc.columns),
+						Check:  resource.TestCheckResourceAttr("powerplatform_data_record.account", "columns.contact_customer_accounts.#", "1"),
+					},
+					relationshipDriftStep(),
+				},
 			})
 		})
 	}
@@ -304,15 +331,18 @@ func TestUnitDataRecordResource_RelationshipColumns_Empty(t *testing.T) {
 			resource.Test(t, resource.TestCase{
 				IsUnitTest:               true,
 				ProtoV6ProviderFactories: mocks.TestUnitTestProtoV6ProviderFactories,
-				Steps: []resource.TestStep{{
-					Config: `
+				Steps: []resource.TestStep{
+					{
+						Config: `
 						variable "members" {
 							type    = set(map(string))
 							default = []
 						}
 					` + relationshipColumnsConfig("tomap({ contact_customer_accounts = "+members+" })"),
-					Check: resource.TestCheckResourceAttr("powerplatform_data_record.account", "columns.contact_customer_accounts.#", "0"),
-				}},
+						Check: resource.TestCheckResourceAttr("powerplatform_data_record.account", "columns.contact_customer_accounts.#", "0"),
+					},
+					relationshipDriftStep(removeRelationshipItemContact1),
+				},
 			})
 		})
 	}
@@ -320,29 +350,15 @@ func TestUnitDataRecordResource_RelationshipColumns_Empty(t *testing.T) {
 
 func TestUnitDataRecordResource_RelationshipColumns_Drift(t *testing.T) {
 	registerContactAndAccountCreateMocks(t)
-	const address = "powerplatform_data_record.account"
 	const first = "00000000-0000-0000-0000-000000000010"
 	const second = "00000000-0000-0000-0000-000000000011"
 	const third = "00000000-0000-0000-0000-000000000012"
-	contacts := func(ids ...string) func() {
-		return func() {
-			rows := make([]map[string]string, 0, len(ids))
-			for _, id := range ids {
-				rows = append(rows, map[string]string{"contactid": id})
-			}
-			httpmock.RegisterResponder("GET", accountReadURL+"/contact_customer_accounts?$select=createdon",
-				httpmock.NewJsonResponderOrPanic(http.StatusOK, map[string]any{"value": rows}))
-		}
-	}
-	wantUpdate := resource.RefreshPlanChecks{
-		PostRefresh: []plancheck.PlanCheck{plancheck.ExpectResourceAction(address, plancheck.ResourceActionUpdate)},
-	}
 	resource.Test(t, resource.TestCase{
 		IsUnitTest:               true,
 		ProtoV6ProviderFactories: mocks.TestUnitTestProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
-				PreConfig: contacts(first, second),
+				PreConfig: serveRelatedContacts(first, second),
 				Config: relationshipColumnsConfig(fmt.Sprintf(`tomap({
 					contact_customer_accounts = toset([
 						tomap({ table_logical_name = "contact", data_record_id = "%s" }),
@@ -351,26 +367,14 @@ func TestUnitDataRecordResource_RelationshipColumns_Drift(t *testing.T) {
 				})`, first, second)),
 			},
 			{
-				PreConfig:    contacts(second, first),
+				PreConfig:    serveRelatedContacts(second, first),
 				RefreshState: true,
 				RefreshPlanChecks: resource.RefreshPlanChecks{
 					PostRefresh: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
 				},
 			},
-			{
-				PreConfig:          contacts(),
-				RefreshState:       true,
-				ExpectNonEmptyPlan: true,
-				Check:              resource.TestCheckResourceAttr(address, "columns.contact_customer_accounts.#", "0"),
-				RefreshPlanChecks:  wantUpdate,
-			},
-			{
-				PreConfig:          contacts(first, second, third),
-				RefreshState:       true,
-				ExpectNonEmptyPlan: true,
-				Check:              resource.TestCheckResourceAttr(address, "columns.contact_customer_accounts.#", "3"),
-				RefreshPlanChecks:  wantUpdate,
-			},
+			relationshipDriftStep(),
+			relationshipDriftStep(first, second, third),
 		},
 	})
 }
