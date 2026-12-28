@@ -1,0 +1,5 @@
+kind: fixed
+body: Skip listing connections in `powerplatform_managed_solution` when the package has no connection references, avoiding unnecessary `Connectivity.Connections.Read` errors with Azure CLI authentication.
+time: 2026-12-28T08:41:08.537980852Z
+custom:
+    Issue: "1353"

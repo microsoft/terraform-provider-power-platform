@@ -123,27 +123,16 @@ func TestUnitManagedSolutionResource_Validate_Create_HappyPath(t *testing.T) {
 		t.Fatalf("failed to resolve solution path: %v", err)
 	}
 
-	httpmock.RegisterResponder("GET", "https://api.bap.microsoft.com/providers/Microsoft.BusinessAppPlatform/scopes/admin/environments/00000000-0000-0000-0000-000000000001?%24expand=permissions%2Cproperties.capacity%2Cproperties%2FbillingPolicy&api-version=2023-06-01",
-		func(req *http.Request) (*http.Response, error) {
-			return httpmock.NewStringResponse(http.StatusOK, httpmock.File("tests/resource/Validate_Create_HappyPath/get_environment_00000000-0000-0000-0000-000000000001.json").String()), nil
-		})
-
-	httpmock.RegisterResponder("GET", "https://000000000000000000000000000000.01.environment.api.powerplatform.com/connectivity/connections?api-version=1",
-		func(req *http.Request) (*http.Response, error) {
-			return httpmock.NewStringResponse(http.StatusOK, httpmock.File("tests/resource/Validate_Create_HappyPath/get_connections.json").String()), nil
-		})
-
-	httpmock.RegisterResponder("GET", "https://00000000-0000-0000-0000-000000000001.crm4.dynamics.com/api/data/v9.2/solutions?%24expand=publisherid&%24orderby=createdon+desc",
-		func(req *http.Request) (*http.Response, error) {
-			return httpmock.NewStringResponse(http.StatusOK, httpmock.File("tests/resource/Validate_Create_HappyPath/get_installed_solutions.json").String()), nil
-		})
+	registerManagedSolutionEnvironmentResponder("Validate_Create_HappyPath")
+	registerForbiddenConnectionsResponder()
 
 	httpmock.RegisterResponder("POST", "https://00000000-0000-0000-0000-000000000001.crm4.dynamics.com/api/data/v9.2/StageSolution",
 		func(req *http.Request) (*http.Response, error) {
 			return httpmock.NewStringResponse(http.StatusOK, httpmock.File("tests/resource/Validate_Create_HappyPath/post_stage_solution.json").String()), nil
 		})
 
-	httpmock.RegisterResponder("POST", "https://00000000-0000-0000-0000-000000000001.crm4.dynamics.com/api/data/v9.2/ImportSolutionAsync",
+	const importURL = "https://00000000-0000-0000-0000-000000000001.crm4.dynamics.com/api/data/v9.2/ImportSolutionAsync"
+	httpmock.RegisterResponder("POST", importURL,
 		func(req *http.Request) (*http.Response, error) {
 			body, err := io.ReadAll(req.Body)
 			if err != nil {
@@ -173,9 +162,8 @@ func TestUnitManagedSolutionResource_Validate_Create_HappyPath(t *testing.T) {
 		})
 
 	httpmock.RegisterResponder("GET", "https://00000000-0000-0000-0000-000000000001.crm4.dynamics.com/api/data/v9.2/solutions?%24expand=publisherid&%24filter=uniquename+eq+%27TerraformSimpleTestSolution%27",
-		func(req *http.Request) (*http.Response, error) {
-			return httpmock.NewStringResponse(http.StatusOK, httpmock.File("tests/resource/Validate_Create_HappyPath/get_solution.json").String()), nil
-		})
+		httpmock.NewStringResponder(http.StatusOK, httpmock.File("tests/resource/Validate_Create_HappyPath/get_installed_solutions.json").String()).
+			Then(httpmock.NewStringResponder(http.StatusOK, httpmock.File("tests/resource/Validate_Create_HappyPath/get_solution.json").String())))
 
 	httpmock.RegisterResponder("DELETE", "https://00000000-0000-0000-0000-000000000001.crm4.dynamics.com/api/data/v9.2/solutions%2886928ed8-df37-4ce2-add5-47030a833bff%29",
 		func(req *http.Request) (*http.Response, error) {
@@ -204,6 +192,53 @@ resource "powerplatform_managed_solution" "solution" {
 					resource.TestCheckResourceAttr("powerplatform_managed_solution.solution", "display_name", "Terraform Simple Test Solution"),
 					resource.TestCheckResourceAttr("powerplatform_managed_solution.solution", "solution_id", "86928ed8-df37-4ce2-add5-47030a833bff"),
 				),
+			},
+		},
+	})
+
+	if calls := httpmock.GetCallCountInfo()["POST "+importURL]; calls != 1 {
+		t.Errorf("expected one solution import, got %d", calls)
+	}
+	if calls := httpmock.GetCallCountInfo()["GET "+connectionsURL]; calls != 0 {
+		t.Errorf("expected no connections lookup for a package without connection references, got %d", calls)
+	}
+}
+
+const connectionsURL = "https://000000000000000000000000000000.01.environment.api.powerplatform.com/connectivity/connections?api-version=1"
+
+func registerForbiddenConnectionsResponder() {
+	httpmock.RegisterResponder("GET", connectionsURL, httpmock.NewStringResponder(http.StatusForbidden,
+		httpmock.File("tests/resource/Validate_Create_HappyPath/get_connections.json").String()))
+}
+
+func TestUnitManagedSolutionResource_Validate_Create_Fails_When_ConnectionsForbidden(t *testing.T) {
+	httpmock.Activate()
+	defer httpmock.DeactivateAndReset()
+
+	mocks.ActivateEnvironmentHttpMocks()
+	registerManagedSolutionEnvironmentResponder("Validate_Create_HappyPath")
+	registerForbiddenConnectionsResponder()
+
+	solutionPath := createTestSolutionWithConnectionReference(t)
+
+	resource.Test(t, resource.TestCase{
+		IsUnitTest:               true,
+		ProtoV6ProviderFactories: mocks.TestUnitTestProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: fmt.Sprintf(`
+resource "powerplatform_managed_solution" "solution" {
+  environment_id = "00000000-0000-0000-0000-000000000001"
+  unique_name    = "CodeEditor"
+  version        = "1.0.0.0"
+  source         = { path = %q }
+
+  connection_references = {
+    codeeditor_sharepoint = "test-connection"
+  }
+}
+`, solutionPath),
+				ExpectError: regexp.MustCompile(`(?s)Unable to resolve connection references.*Connectivity\.Connections\.Read`),
 			},
 		},
 	})
@@ -305,10 +340,7 @@ func TestUnitManagedSolutionResource_Validate_Create_Fails_When_ConnectionRefere
 
 	mocks.ActivateEnvironmentHttpMocks()
 
-	solutionPath := createTestSolutionZip(t, map[string]string{
-		"solution.xml":       `<ImportExportXml><SolutionManifest><UniqueName>CodeEditor</UniqueName><Version>1.0.0.0</Version><Managed>1</Managed><LocalizedNames><LocalizedName description="Code Editor" /></LocalizedNames></SolutionManifest></ImportExportXml>`,
-		"customizations.xml": `<ImportExportXml><connectionreferences><connectionreference connectionreferencelogicalname="codeeditor_sharepoint"><connectorid>/providers/Microsoft.PowerApps/apis/shared_sharepointonline</connectorid></connectionreference></connectionreferences></ImportExportXml>`,
-	})
+	solutionPath := createTestSolutionWithConnectionReference(t)
 
 	registerManagedSolutionEnvironmentResponder("Validate_Create_Fails_When_ConnectionReferenceMissing")
 
@@ -473,6 +505,14 @@ func registerManagedSolutionEnvironmentResponder(testFolder string) {
 		func(req *http.Request) (*http.Response, error) {
 			return httpmock.NewStringResponse(http.StatusOK, httpmock.File(fmt.Sprintf("tests/resource/%s/get_installed_solutions.json", testFolder)).String()), nil
 		})
+}
+
+func createTestSolutionWithConnectionReference(t *testing.T) string {
+	t.Helper()
+	return createTestSolutionZip(t, map[string]string{
+		"solution.xml":       `<ImportExportXml><SolutionManifest><UniqueName>CodeEditor</UniqueName><Version>1.0.0.0</Version><Managed>1</Managed><LocalizedNames><LocalizedName description="Code Editor" /></LocalizedNames></SolutionManifest></ImportExportXml>`,
+		"customizations.xml": `<ImportExportXml><connectionreferences><connectionreference connectionreferencelogicalname="codeeditor_sharepoint"><connectorid>/providers/Microsoft.PowerApps/apis/shared_sharepointonline</connectorid></connectionreference></connectionreferences></ImportExportXml>`,
+	})
 }
 
 func createTestSolutionZip(t *testing.T, files map[string]string) string {
