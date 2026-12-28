@@ -501,19 +501,19 @@ func (r *Resource) applyManagedSolution(ctx context.Context, plan *ResourceModel
 		return nil
 	}
 
-	connections, err := r.Client.getConnections(ctx, plan.EnvironmentId.ValueString())
-	if err != nil {
-		diagnostics.AddError("Unable to resolve connection references", err.Error())
-		return nil
-	}
+	var componentParameters []any
+	if len(pkg.ConnectionReferences) > 0 {
+		connections, err := r.Client.getConnections(ctx, plan.EnvironmentId.ValueString())
+		if err != nil {
+			diagnostics.AddError("Unable to resolve connection references", err.Error())
+			return nil
+		}
 
-	componentParameters, err := buildConnectionParameters(pkg.ConnectionReferences, configuredRefs, connections)
-	if err != nil {
-		diagnostics.AddError("Unable to build managed solution connection reference bindings", err.Error())
-		return nil
-	}
-	if len(componentParameters) == 0 {
-		componentParameters = nil
+		componentParameters, err = buildConnectionParameters(pkg.ConnectionReferences, configuredRefs, connections)
+		if err != nil {
+			diagnostics.AddError("Unable to build managed solution connection reference bindings", err.Error())
+			return nil
+		}
 	}
 
 	content, err := readSourceContent(sourcePath)
