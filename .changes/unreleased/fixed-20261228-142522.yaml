@@ -1,0 +1,5 @@
+kind: fixed
+body: Allow oidc_token and oidc_token_file_path without an OIDC request token or URL
+time: 2026-12-28T14:25:22.329924557Z
+custom:
+    Issue: "1357"

@@ -121,9 +121,13 @@ Whether using OIDC with a generic token, GitHub Action, or Azure DevOps Pipeline
     $env:POWER_PLATFORM_USE_OIDC="true"
     ```
 
-### Generic OIDC token (Environment Variables)
+### Generic OIDC token
 
-The provider will use the `POWER_PLATFORM_OIDC_REQUEST_URI` and `POWER_PLATFORM_OIDC_TOKEN` environment variables to authenticate to Power Platform. These variables are set by the CI/CD system when using OIDC authentication.
+With `use_oidc = true`, the provider looks for an ID token in this order:
+
+1. A token supplied through `oidc_token` or `ARM_OIDC_TOKEN`.
+2. A file specified by `oidc_token_file_path` or `ARM_OIDC_TOKEN_FILE_PATH`. If the file cannot be read, authentication fails.
+3. A request to the OIDC provider. Only this option requires both `oidc_request_token` and `oidc_request_url`. You can also set them through `ARM_OIDC_REQUEST_TOKEN` and `ARM_OIDC_REQUEST_URL`, or use the GitHub Actions variables `ACTIONS_ID_TOKEN_REQUEST_TOKEN` and `ACTIONS_ID_TOKEN_REQUEST_URL`.
 
 ### Pipeline Example of using OIDC with Azure DevOps with the task `Azure-CLI@2`
 
