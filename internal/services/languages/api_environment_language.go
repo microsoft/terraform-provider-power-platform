@@ -18,8 +18,6 @@ import (
 	"github.com/microsoft/terraform-provider-power-platform/internal/services/environment"
 )
 
-const languageAPI = "/api/data/" + constants.DATAVERSE_API_VERSION + "/"
-
 // Resolve the base language on every operation, including import and destroy. Never
 // adopt or deprovision the base language, even if the database was replaced.
 func (c *client) languageTarget(ctx context.Context, id string, code int64) (host, location string, err error) {
@@ -50,7 +48,7 @@ func (c *client) languageTarget(ctx context.Context, id string, code int64) (hos
 }
 
 func (c *client) installed(ctx context.Context, host string, code int64) (bool, error) {
-	endpoint := helpers.BuildApiUrl(host, languageAPI+"RetrieveProvisionedLanguages()", nil)
+	endpoint := helpers.BuildApiUrl(host, constants.DATAVERSE_API_PATH+"RetrieveProvisionedLanguages()", nil)
 	var list provisionedLanguagesDto
 	_, err := c.Api.Execute(ctx, nil, http.MethodGet, endpoint, nil, nil, []int{http.StatusOK}, &list)
 	if err != nil {
@@ -97,7 +95,7 @@ func (c *client) ensureLanguage(ctx context.Context, plan ResourceModel) error {
 	}
 
 	// Neither Dataverse action is safe to replay after an ambiguous response.
-	endpoint := helpers.BuildApiUrl(host, languageAPI+"ProvisionLanguageAsync", nil)
+	endpoint := helpers.BuildApiUrl(host, constants.DATAVERSE_API_PATH+"ProvisionLanguageAsync", nil)
 	var result provisionLanguageResponseDto
 	// Dataverse can return 202 Accepted with the job ID, not just 200 OK.
 	_, err = c.Api.ExecuteWithoutRetry(ctx, nil, http.MethodPost, endpoint, nil, provisionLanguageDto{Language: code}, []int{http.StatusOK, http.StatusAccepted}, &result)
@@ -115,8 +113,8 @@ func (c *client) ensureLanguage(ctx context.Context, plan ResourceModel) error {
 }
 
 func (c *client) pendingLanguage(ctx context.Context, host string) (string, error) {
-	endpoint := helpers.BuildApiUrl(host, languageAPI+"asyncoperations", url.Values{
-		"$filter": {"name eq 'ProvisionLanguage' and statecode ne 3"},
+	endpoint := helpers.BuildApiUrl(host, constants.DATAVERSE_API_PATH+"asyncoperations", url.Values{
+		"$filter": {fmt.Sprintf("name eq 'ProvisionLanguage' and statecode ne %d", constants.DATAVERSE_ASYNC_OPERATION_STATE_COMPLETED)},
 		"$select": {"asyncoperationid"},
 		"$top":    {"1"},
 	})
@@ -139,7 +137,7 @@ func (c *client) pendingLanguage(ctx context.Context, host string) (string, erro
 }
 
 func (c *client) waitForLanguage(ctx context.Context, host, operationID string, code int64) error {
-	endpoint := helpers.BuildApiUrl(host, languageAPI+"asyncoperations("+operationID+")", url.Values{"$select": {"statecode,statuscode"}})
+	endpoint := helpers.BuildApiUrl(host, constants.DATAVERSE_API_PATH+"asyncoperations("+operationID+")", url.Values{"$select": {"statecode,statuscode"}})
 	// A newly queued job may not be readable immediately. Only tolerate
 	// not-found during initial visibility, never after seeing the operation.
 	visible := false
@@ -147,7 +145,7 @@ func (c *client) waitForLanguage(ctx context.Context, host, operationID string, 
 		var operation languageOperationDto
 		resp, err := c.Api.Execute(ctx, nil, http.MethodGet, endpoint, nil, nil, []int{http.StatusOK}, &operation)
 		if err != nil {
-			if visible || attempt >= 4 || resp == nil || resp.HttpResponse == nil || resp.HttpResponse.StatusCode != http.StatusNotFound {
+			if visible || attempt >= constants.ENVIRONMENT_LANGUAGE_VISIBILITY_MAX_RETRIES || resp == nil || resp.HttpResponse == nil || resp.HttpResponse.StatusCode != http.StatusNotFound {
 				return fmt.Errorf("reading operation %s: %w", operationID, err)
 			}
 		} else {
@@ -156,13 +154,13 @@ func (c *client) waitForLanguage(ctx context.Context, host, operationID string, 
 				return fmt.Errorf("operation %s returned incomplete status", operationID)
 			}
 		}
-		if visible && *operation.State == 3 {
+		if visible && *operation.State == constants.DATAVERSE_ASYNC_OPERATION_STATE_COMPLETED {
 			switch *operation.Status {
-			case 30:
+			case constants.DATAVERSE_ASYNC_OPERATION_STATUS_SUCCEEDED:
 				return c.confirmLanguage(ctx, host, code)
-			case 31:
+			case constants.DATAVERSE_ASYNC_OPERATION_STATUS_FAILED:
 				return fmt.Errorf("operation %s failed", operationID)
-			case 32:
+			case constants.DATAVERSE_ASYNC_OPERATION_STATUS_CANCELED:
 				return fmt.Errorf("operation %s canceled", operationID)
 			default:
 				return fmt.Errorf("operation %s completed with unexpected status %d", operationID, *operation.Status)
@@ -171,7 +169,7 @@ func (c *client) waitForLanguage(ctx context.Context, host, operationID string, 
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("waiting for operation %s: %w; check Dataverse before retrying", operationID, ctx.Err())
-		case <-time.After(15 * time.Second):
+		case <-time.After(constants.ENVIRONMENT_LANGUAGE_POLL_INTERVAL):
 		}
 	}
 }
@@ -184,13 +182,13 @@ func (c *client) confirmLanguage(ctx context.Context, host string, code int64) e
 		if err != nil || installed {
 			return err
 		}
-		if attempt >= 4 {
+		if attempt >= constants.ENVIRONMENT_LANGUAGE_VISIBILITY_MAX_RETRIES {
 			return fmt.Errorf("installation completed but language %d is not provisioned; check Dataverse before applying again", code)
 		}
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("confirming language %d: %w", code, ctx.Err())
-		case <-time.After(15 * time.Second):
+		case <-time.After(constants.ENVIRONMENT_LANGUAGE_POLL_INTERVAL):
 		}
 	}
 }
@@ -200,7 +198,7 @@ func (c *client) removeLanguage(ctx context.Context, host string, code int64, cl
 	if err != nil || !installed {
 		return err
 	}
-	endpoint := helpers.BuildApiUrl(host, languageAPI+"DeprovisionLanguage", nil)
+	endpoint := helpers.BuildApiUrl(host, constants.DATAVERSE_API_PATH+"DeprovisionLanguage", nil)
 	body := deprovisionLanguageDto{Language: code, CleanupLanguageRows: cleanup}
 	_, err = c.Api.ExecuteWithoutRetry(ctx, nil, http.MethodPost, endpoint, nil, body, []int{http.StatusNoContent}, nil)
 	return err

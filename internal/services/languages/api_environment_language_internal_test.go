@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/jarcoal/httpmock"
@@ -14,6 +15,32 @@ import (
 	"github.com/microsoft/terraform-provider-power-platform/internal/config"
 	"github.com/stretchr/testify/require"
 )
+
+func TestUnitEnvironmentLanguageResource_VisibilityRetries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		httpmock.Activate()
+		defer httpmock.DeactivateAndReset()
+		const host = "example.crm.dynamics.com"
+		const base = "https://" + host + "/api/data/v9.2/"
+		const id = "00000000-0000-0000-0000-000000000001"
+		cfg := &config.ProviderConfig{TestMode: true}
+		client := newLanguagesClient(api.NewApiClientBase(cfg, api.NewAuthBase(cfg)))
+		httpmock.RegisterResponder("GET", base+"asyncoperations%28"+id+"%29", httpmock.NewStringResponder(http.StatusNotFound, `{}`))
+		httpmock.RegisterResponder("GET", base+"RetrieveProvisionedLanguages%28%29", httpmock.NewStringResponder(http.StatusOK, `{"RetrieveProvisionedLanguages":[1033]}`))
+
+		// Each visibility window allows one initial GET and four 15-second retries.
+		start := time.Now()
+		require.ErrorContains(t, client.waitForLanguage(t.Context(), host, id, 1031), "reading operation")
+		require.Equal(t, 5, httpmock.GetTotalCallCount())
+		require.Equal(t, time.Minute, time.Since(start))
+
+		httpmock.ZeroCallCounters()
+		start = time.Now()
+		require.ErrorContains(t, client.confirmLanguage(t.Context(), host, 1031), "not provisioned")
+		require.Equal(t, 5, httpmock.GetTotalCallCount())
+		require.Equal(t, time.Minute, time.Since(start))
+	})
+}
 
 // A queued job may not be readable yet. Its completion and the updated list of
 // languages may also become visible on different reads. Neither gap should cause
