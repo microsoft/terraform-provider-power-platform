@@ -9,6 +9,20 @@ import (
 	"github.com/microsoft/terraform-provider-power-platform/internal/helpers"
 )
 
+type Resource struct {
+	helpers.TypeInfo
+	client client
+}
+
+type ResourceModel struct {
+	ID                  types.String   `tfsdk:"id"`
+	EnvironmentID       types.String   `tfsdk:"environment_id"`
+	LanguageCode        types.Int64    `tfsdk:"language_code"`
+	WaitForCompletion   types.Bool     `tfsdk:"wait_for_completion"`
+	CleanupLanguageRows types.Bool     `tfsdk:"cleanup_language_rows"`
+	Timeouts            timeouts.Value `tfsdk:"timeouts"`
+}
+
 type DataSource struct {
 	helpers.TypeInfo
 	LanguagesClient client

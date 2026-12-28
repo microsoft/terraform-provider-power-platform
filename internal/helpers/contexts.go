@@ -143,7 +143,12 @@ func enterTimeoutContext[T AllowedRequestTypes](ctx context.Context, typ TypeInf
 			return ctx, nil
 		}
 
-		dur, err := tos.Delete(ctx, constants.DEFAULT_RESOURCE_OPERATION_TIMEOUT_IN_MINUTES)
+		defaultDeleteTimeout := constants.DEFAULT_RESOURCE_OPERATION_TIMEOUT_IN_MINUTES
+		if typ.DefaultDeleteTimeout > 0 {
+			defaultDeleteTimeout = typ.DefaultDeleteTimeout
+		}
+
+		dur, err := tos.Delete(ctx, defaultDeleteTimeout)
 		if err != nil {
 			// function returns default timeout even if error occurs
 			tflog.Debug(ctx, "Could not retrieve delete timeout, using default")

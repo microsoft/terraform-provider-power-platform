@@ -1,0 +1,207 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+package languages
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"slices"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/microsoft/terraform-provider-power-platform/internal/constants"
+	"github.com/microsoft/terraform-provider-power-platform/internal/helpers"
+	"github.com/microsoft/terraform-provider-power-platform/internal/services/environment"
+)
+
+const languageAPI = "/api/data/" + constants.DATAVERSE_API_VERSION + "/"
+
+// Resolve the base language on every operation, including import and destroy. Never
+// adopt or deprovision the base language, even if the database was replaced.
+func (c *client) languageTarget(ctx context.Context, id string, code int64) (host, location string, err error) {
+	environments := environment.NewEnvironmentClient(c.Api)
+	env, err := environments.GetEnvironment(ctx, id)
+	if err != nil {
+		return "", "", err
+	}
+	metadata := env.Properties.LinkedEnvironmentMetadata
+	if metadata == nil || metadata.InstanceURL == "" {
+		return "", "", fmt.Errorf("environment %s requires Dataverse", id)
+	}
+	if metadata.BaseLanguage <= 0 {
+		return "", "", errors.New("could not determine the Dataverse base language")
+	}
+	if int64(metadata.BaseLanguage) == code {
+		return "", "", fmt.Errorf("cannot manage base language %d as an additional language", code)
+	}
+	instance, err := url.Parse(metadata.InstanceURL)
+	if err != nil || instance.Scheme != constants.HTTPS || instance.Host == "" {
+		return "", "", errors.New("invalid Dataverse instance URL")
+	}
+	location = env.Location
+	if env.MacroRegion != "" {
+		location = env.MacroRegion
+	}
+	return instance.Host, location, nil
+}
+
+func (c *client) installed(ctx context.Context, host string, code int64) (bool, error) {
+	endpoint := helpers.BuildApiUrl(host, languageAPI+"RetrieveProvisionedLanguages()", nil)
+	var list provisionedLanguagesDto
+	_, err := c.Api.Execute(ctx, nil, http.MethodGet, endpoint, nil, nil, []int{http.StatusOK}, &list)
+	if err != nil {
+		return false, fmt.Errorf("RetrieveProvisionedLanguages: %w", err)
+	}
+	// A valid response includes at least the base language. Don't mistake a malformed
+	// response for drift: provisioning an installed language starts a full reinstall.
+	if len(list.Codes) == 0 {
+		return false, errors.New("RetrieveProvisionedLanguages returned no language codes")
+	}
+	return slices.Contains(list.Codes, code), nil
+}
+
+func (c *client) ensureLanguage(ctx context.Context, plan ResourceModel) error {
+	code := plan.LanguageCode.ValueInt64()
+	host, location, err := c.languageTarget(ctx, plan.EnvironmentID.ValueString(), code)
+	if err != nil {
+		return err
+	}
+	available, err := c.GetLanguagesByLocation(ctx, location)
+	if err != nil {
+		return fmt.Errorf("listing available languages: %w", err)
+	}
+	if !slices.ContainsFunc(available.Value, func(l languageDto) bool { return l.Properties.LocaleID == code }) {
+		return fmt.Errorf("language %d is not available in %s", code, location)
+	}
+	installed, err := c.installed(ctx, host, code)
+	if err != nil || installed {
+		return err
+	}
+
+	// A no-wait apply or a lost response can leave a running installation with
+	// no Terraform state. Dataverse names the job ProvisionLanguage but does
+	// not identify the LCID in its name. Never infer success from that job alone.
+	pending, err := c.pendingLanguage(ctx, host)
+	if err != nil {
+		return err
+	}
+	if pending != "" {
+		if !plan.WaitForCompletion.ValueBool() {
+			return errors.New("a Dataverse language installation is already running; retry after it finishes")
+		}
+		return c.waitForLanguage(ctx, host, pending, code)
+	}
+
+	// Neither Dataverse action is safe to replay after an ambiguous response.
+	endpoint := helpers.BuildApiUrl(host, languageAPI+"ProvisionLanguageAsync", nil)
+	var result provisionLanguageResponseDto
+	// Dataverse can return 202 Accepted with the job ID, not just 200 OK.
+	_, err = c.Api.ExecuteWithoutRetry(ctx, nil, http.MethodPost, endpoint, nil, provisionLanguageDto{Language: code}, []int{http.StatusOK, http.StatusAccepted}, &result)
+	if err != nil {
+		return fmt.Errorf("ProvisionLanguageAsync: %w", err)
+	}
+	operationID, err := uuid.Parse(result.AsyncOperationID)
+	if err != nil || operationID == uuid.Nil {
+		return errors.New("ProvisionLanguageAsync did not return a valid AsyncOperationId; check Dataverse before retrying")
+	}
+	if !plan.WaitForCompletion.ValueBool() {
+		return nil
+	}
+	return c.waitForLanguage(ctx, host, operationID.String(), code)
+}
+
+func (c *client) pendingLanguage(ctx context.Context, host string) (string, error) {
+	endpoint := helpers.BuildApiUrl(host, languageAPI+"asyncoperations", url.Values{
+		"$filter": {"name eq 'ProvisionLanguage' and statecode ne 3"},
+		"$select": {"asyncoperationid"},
+		"$top":    {"1"},
+	})
+	var jobs pendingLanguagesDto
+	_, err := c.Api.Execute(ctx, nil, http.MethodGet, endpoint, nil, nil, []int{http.StatusOK}, &jobs)
+	if err != nil {
+		return "", fmt.Errorf("checking for pending language installations: %w", err)
+	}
+	if jobs.Value == nil {
+		return "", errors.New("missing asyncoperations result")
+	}
+	if len(jobs.Value) == 0 {
+		return "", nil
+	}
+	id, err := uuid.Parse(jobs.Value[0].AsyncOperationID)
+	if err != nil || id == uuid.Nil {
+		return "", errors.New("invalid pending language operation ID")
+	}
+	return id.String(), nil
+}
+
+func (c *client) waitForLanguage(ctx context.Context, host, operationID string, code int64) error {
+	endpoint := helpers.BuildApiUrl(host, languageAPI+"asyncoperations("+operationID+")", url.Values{"$select": {"statecode,statuscode"}})
+	// A newly queued job may not be readable immediately. Only tolerate
+	// not-found during initial visibility, never after seeing the operation.
+	visible := false
+	for attempt := 0; ; attempt++ {
+		var operation languageOperationDto
+		resp, err := c.Api.Execute(ctx, nil, http.MethodGet, endpoint, nil, nil, []int{http.StatusOK}, &operation)
+		if err != nil {
+			if visible || attempt >= 4 || resp == nil || resp.HttpResponse == nil || resp.HttpResponse.StatusCode != http.StatusNotFound {
+				return fmt.Errorf("reading operation %s: %w", operationID, err)
+			}
+		} else {
+			visible = true
+			if operation.State == nil || operation.Status == nil {
+				return fmt.Errorf("operation %s returned incomplete status", operationID)
+			}
+		}
+		if visible && *operation.State == 3 {
+			switch *operation.Status {
+			case 30:
+				return c.confirmLanguage(ctx, host, code)
+			case 31:
+				return fmt.Errorf("operation %s failed", operationID)
+			case 32:
+				return fmt.Errorf("operation %s canceled", operationID)
+			default:
+				return fmt.Errorf("operation %s completed with unexpected status %d", operationID, *operation.Status)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for operation %s: %w; check Dataverse before retrying", operationID, ctx.Err())
+		case <-time.After(15 * time.Second):
+		}
+	}
+}
+
+// The provisioned list can lag the job. Give it a minute to converge without
+// waiting the entire create timeout on a recovered job for a different LCID.
+func (c *client) confirmLanguage(ctx context.Context, host string, code int64) error {
+	for attempt := 0; ; attempt++ {
+		installed, err := c.installed(ctx, host, code)
+		if err != nil || installed {
+			return err
+		}
+		if attempt >= 4 {
+			return fmt.Errorf("installation completed but language %d is not provisioned; check Dataverse before applying again", code)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("confirming language %d: %w", code, ctx.Err())
+		case <-time.After(15 * time.Second):
+		}
+	}
+}
+
+func (c *client) removeLanguage(ctx context.Context, host string, code int64, cleanup bool) error {
+	installed, err := c.installed(ctx, host, code)
+	if err != nil || !installed {
+		return err
+	}
+	endpoint := helpers.BuildApiUrl(host, languageAPI+"DeprovisionLanguage", nil)
+	body := deprovisionLanguageDto{Language: code, CleanupLanguageRows: cleanup}
+	_, err = c.Api.ExecuteWithoutRetry(ctx, nil, http.MethodPost, endpoint, nil, body, []int{http.StatusNoContent}, nil)
+	return err
+}
