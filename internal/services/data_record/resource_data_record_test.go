@@ -17,6 +17,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/statecheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
@@ -392,6 +393,127 @@ func TestAccDataRecordResource_Validate_Update(t *testing.T) {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestMatchResourceAttr("powerplatform_data_record.data_record_sample_contact1", "environment_id", regexp.MustCompile(helpers.GuidRegex)),
 					resource.TestCheckResourceAttr("powerplatform_data_record.data_record_sample_contact1", "table_logical_name", "contact"),
+				),
+			},
+		},
+	})
+}
+
+// TestAccDataRecordResource_Validate_Replace_On_Primary_Id_Change covers issue #1352: setting a
+// contact's primary id column to a different GUID replaces the row instead of updating it in place.
+func TestAccDataRecordResource_Validate_Replace_On_Primary_Id_Change(t *testing.T) {
+	const newContactId = "5a9a0c36-1f0b-4b7e-9d2a-6c3f0e1b1352"
+	generatedId := &mocks.StateValue{}
+	replacedId := &mocks.StateValue{}
+	updatedId := &mocks.StateValue{}
+
+	environment := `
+	resource "powerplatform_environment" "test_env" {
+		display_name     = "` + mocks.TestName() + `"
+		location         = "unitedstates"
+		environment_type = "Sandbox"
+		dataverse = {
+		  language_code     = "1033"
+		  currency_code     = "USD"
+		  security_group_id = "00000000-0000-0000-0000-000000000000"
+		}
+	}
+	`
+	// Lists every contact with the test's last name, so a row left behind after the replacement shows up.
+	contacts := `
+	data "powerplatform_data_records" "contacts" {
+		environment_id    = powerplatform_environment.test_env.id
+		entity_collection = "contacts"
+		filter            = "lastname eq 'Replace1352'"
+		select            = ["contactid", "firstname"]
+
+		depends_on = [powerplatform_data_record.contact]
+	}
+	`
+	contact := func(columns string) string {
+		return `
+		resource "powerplatform_data_record" "contact" {
+			environment_id     = powerplatform_environment.test_env.id
+			table_logical_name = "contact"
+			columns = {
+				lastname = "Replace1352"
+				` + columns + `
+			}
+		}
+		`
+	}
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: mocks.TestAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				// Create the contact with an id that Dataverse generates.
+				Config: environment + contact(`firstname = "John"`) + contacts,
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue("powerplatform_data_record.contact", tfjsonpath.New("id"), mocks.GetStateValue(generatedId)),
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestMatchResourceAttr("powerplatform_data_record.contact", "id", regexp.MustCompile(helpers.GuidRegex)),
+					resource.TestCheckResourceAttr("data.powerplatform_data_records.contacts", "rows.#", "1"),
+				),
+			},
+			{
+				// Setting contactid to a different, unused GUID replaces the row.
+				Config: environment + contact(`firstname = "John"
+				contactid = "`+newContactId+`"`) + contacts,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("powerplatform_data_record.contact", plancheck.ResourceActionReplace),
+					},
+				},
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue("powerplatform_data_record.contact", tfjsonpath.New("id"), mocks.GetStateValue(replacedId)),
+					statecheck.ExpectKnownValue("powerplatform_data_record.contact", tfjsonpath.New("columns"),
+						knownvalue.MapExact(map[string]knownvalue.Check{
+							"lastname":  knownvalue.StringExact("Replace1352"),
+							"firstname": knownvalue.StringExact("John"),
+							"contactid": knownvalue.StringExact(newContactId),
+						})),
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("powerplatform_data_record.contact", "id", newContactId),
+					mocks.TestStateValueMatch(generatedId, replacedId, func(a, b *mocks.StateValue) error {
+						if a.Value == b.Value {
+							return fmt.Errorf("expected the replaced contact to get a new id, but it kept %s", a.Value)
+						}
+						return nil
+					}),
+					// The old row is gone: only the new row has the test's last name.
+					resource.TestCheckResourceAttr("data.powerplatform_data_records.contacts", "rows.#", "1"),
+					resource.TestCheckResourceAttr("data.powerplatform_data_records.contacts", "rows.0.contactid", newContactId),
+					resource.TestCheckResourceAttr("data.powerplatform_data_records.contacts", "rows.0.firstname", "John"),
+				),
+			},
+			{
+				// Changing a field other than the key updates the same row in place.
+				Config: environment + contact(`firstname = "Jane"
+				contactid = "`+newContactId+`"`) + contacts,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("powerplatform_data_record.contact", plancheck.ResourceActionUpdate),
+					},
+					PostApplyPostRefresh: []plancheck.PlanCheck{
+						plancheck.ExpectEmptyPlan(),
+					},
+				},
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue("powerplatform_data_record.contact", tfjsonpath.New("id"), mocks.GetStateValue(updatedId)),
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("powerplatform_data_record.contact", "id", newContactId),
+					mocks.TestStateValueMatch(replacedId, updatedId, func(a, b *mocks.StateValue) error {
+						if a.Value != b.Value {
+							return fmt.Errorf("expected the contact to keep id %s after an in-place update, got %s", a.Value, b.Value)
+						}
+						return nil
+					}),
+					resource.TestCheckResourceAttr("data.powerplatform_data_records.contacts", "rows.#", "1"),
+					resource.TestCheckResourceAttr("data.powerplatform_data_records.contacts", "rows.0.firstname", "Jane"),
 				),
 			},
 		},
