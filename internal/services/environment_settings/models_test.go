@@ -4,7 +4,6 @@
 package environment_settings
 
 import (
-	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -23,7 +22,7 @@ func TestUnitConvertFromEnvironmentPrivacyAndSecuritySettings_OmittedBlock_Omits
 	}
 	dto := &environmentOrgSettingsDto{}
 
-	if err := convertFromEnvironmentPrivacyAndSecuritySettings(context.Background(), model, dto); err != nil {
+	if err := convertFromEnvironmentPrivacyAndSecuritySettings(model.PrivacyAndSecurity, model.PrivacyAndSecurity, dto); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -41,7 +40,7 @@ func TestUnitConvertFromEnvironmentPrivacyAndSecuritySettings_UnknownBlock_Omits
 	}
 	dto := &environmentOrgSettingsDto{}
 
-	if err := convertFromEnvironmentPrivacyAndSecuritySettings(context.Background(), model, dto); err != nil {
+	if err := convertFromEnvironmentPrivacyAndSecuritySettings(model.PrivacyAndSecurity, model.PrivacyAndSecurity, dto); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -61,7 +60,7 @@ func TestUnitConvertFromEnvironmentPrivacyAndSecuritySettings_OmittedAttribute_O
 	}
 	dto := &environmentOrgSettingsDto{}
 
-	if err := convertFromEnvironmentPrivacyAndSecuritySettings(context.Background(), model, dto); err != nil {
+	if err := convertFromEnvironmentPrivacyAndSecuritySettings(model.PrivacyAndSecurity, model.PrivacyAndSecurity, dto); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -81,7 +80,7 @@ func TestUnitConvertFromEnvironmentPrivacyAndSecuritySettings_EmptySet_ClearsBlo
 	}
 	dto := &environmentOrgSettingsDto{}
 
-	if err := convertFromEnvironmentPrivacyAndSecuritySettings(context.Background(), model, dto); err != nil {
+	if err := convertFromEnvironmentPrivacyAndSecuritySettings(model.PrivacyAndSecurity, model.PrivacyAndSecurity, dto); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -108,7 +107,7 @@ func TestUnitConvertFromEnvironmentPrivacyAndSecuritySettings_PopulatedSet_Joins
 	}
 	dto := &environmentOrgSettingsDto{}
 
-	if err := convertFromEnvironmentPrivacyAndSecuritySettings(context.Background(), model, dto); err != nil {
+	if err := convertFromEnvironmentPrivacyAndSecuritySettings(model.PrivacyAndSecurity, model.PrivacyAndSecurity, dto); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -136,7 +135,32 @@ func blockedAttachmentsInPatchBody(t *testing.T, dto *environmentOrgSettingsDto)
 	return strings.Contains(string(body), `"blockedattachments"`)
 }
 
-func TestUnitConvertBlockedAttachmentsToSetValues(t *testing.T) {
+func TestUnitConvertFromEnvironmentPrivacyAndSecuritySettings_PartialUnknown(t *testing.T) {
+	attrs := map[string]attr.Type{
+		"blocked_mime_types":             types.SetType{ElemType: types.StringType},
+		"enable_content_security_policy": types.BoolType,
+		"report_script_errors":           types.StringType,
+	}
+	config := types.ObjectValueMust(attrs, map[string]attr.Value{
+		"blocked_mime_types":             types.SetValueMust(types.StringType, []attr.Value{types.StringUnknown()}),
+		"enable_content_security_policy": types.BoolUnknown(),
+		"report_script_errors":           types.StringValue("NoPreference"),
+	})
+	plan := types.ObjectValueMust(attrs, map[string]attr.Value{
+		"blocked_mime_types":             types.SetValueMust(types.StringType, nil),
+		"enable_content_security_policy": types.BoolValue(false),
+		"report_script_errors":           types.StringUnknown(),
+	})
+	dto := &environmentOrgSettingsDto{}
+	if err := convertFromEnvironmentPrivacyAndSecuritySettings(plan, config, dto); err != nil {
+		t.Fatal(err)
+	}
+	if dto.BlockedMimeTypes != nil || dto.IsContentSecurityPolicyEnabled != nil || dto.ReportScriptErrors != nil {
+		t.Error("unknown inputs must not be written as empty, false or zero")
+	}
+}
+
+func TestUnitSplitBlockedValues(t *testing.T) {
 	stringPtr := func(s string) *string { return &s }
 
 	tests := []struct {
@@ -161,7 +185,7 @@ func TestUnitConvertBlockedAttachmentsToSetValues(t *testing.T) {
 		},
 		{
 			name:     "messy list with whitespace, trailing and duplicate semicolons",
-			input:    stringPtr(" exe; dll ;;js ; "),
+			input:    stringPtr(" exe; dll ;;js ; exe;"),
 			expected: []string{"exe", "dll", "js"},
 		},
 		{
@@ -173,7 +197,7 @@ func TestUnitConvertBlockedAttachmentsToSetValues(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			values := convertBlockedAttachmentsToSetValues(tt.input)
+			values := splitBlockedValues(tt.input)
 
 			if len(values) != len(tt.expected) {
 				t.Fatalf("expected %d values %v, got %d values %v", len(tt.expected), tt.expected, len(values), values)

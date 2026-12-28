@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
@@ -175,12 +176,43 @@ func (r *EnvironmentSettingsResource) Schema(ctx context.Context, req resource.S
 				},
 			},
 			"privacy_and_security": schema.SingleNestedAttribute{
-				MarkdownDescription: "Privacy and Security settings. See the environment Privacy + Security settings for more details.",
+				MarkdownDescription: "Privacy and security settings. Only explicitly configured values are sent to Dataverse. Omit or set a field to null to leave its current value unchanged. When passing these settings between environments, select individual fields rather than copying the entire object, which includes service defaults.",
 				Optional:            true, Computed: true,
 				PlanModifiers: []planmodifier.Object{
 					objectplanmodifier.UseStateForUnknown(),
 				},
 				Attributes: map[string]schema.Attribute{
+					"blocked_mime_types": schema.SetAttribute{
+						MarkdownDescription: "Blocked MIME types. An allow list takes precedence over the block list. Set to an empty set to clear the list.",
+						ElementType:         types.StringType,
+						Optional:            true, Computed: true,
+						PlanModifiers: []planmodifier.Set{setplanmodifier.UseStateForUnknown()},
+						Validators: []validator.Set{
+							setvalidator.ValueStringsAre(stringvalidator.RegexMatches(regexp.MustCompile(`^[^;\s/]+/[^;\s/]+$`), "Specify one MIME type per element, for example text/xml.")),
+						},
+					},
+					"enable_content_security_policy": schema.BoolAttribute{
+						MarkdownDescription: "Enable Content Security Policy for model-driven apps.",
+						Optional:            true, Computed: true,
+						PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
+					},
+					"enable_content_security_policy_for_canvas": schema.BoolAttribute{
+						MarkdownDescription: "Enable Content Security Policy for canvas apps.",
+						Optional:            true, Computed: true,
+						PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
+					},
+					"report_script_errors": schema.StringAttribute{
+						MarkdownDescription: "Script error reporting preference: `NoPreference`, `AskForPermission`, `AutomaticallySend`, or `NeverSend`.",
+						Optional:            true, Computed: true,
+						PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+						Validators:    []validator.String{stringvalidator.OneOf(reportScriptErrors...)},
+					},
+					"ip_based_storage_access_signature_mode": schema.StringAttribute{
+						MarkdownDescription: "Storage SAS IP restriction mode: `IpBindingOnly`, `IpFirewallOnly`, `IpBindingAndIpFirewall`, or `IpBindingOrIpFirewall`. This does not enable restrictions or configure IP ranges. See [SAS IP restrictions](https://learn.microsoft.com/power-platform/admin/security/data-storage#storage-shared-access-signature-sas-ip-restriction).",
+						Optional:            true, Computed: true,
+						PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+						Validators:    []validator.String{stringvalidator.OneOf(storageSignatureModes...)},
+					},
 					"blocked_attachment_extensions": schema.SetAttribute{
 						ElementType:         types.StringType,
 						MarkdownDescription: "Blocked attachment extensions enforced at the environment level.",

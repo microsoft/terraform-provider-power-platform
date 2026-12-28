@@ -1,0 +1,5 @@
+kind: added
+body: Add blocked MIME types, content security policies, script error reporting and storage SAS IP mode to the `powerplatform_environment_settings` resource and data source.
+time: 2026-12-28T09:25:08.208082664Z
+custom:
+    Issue: "1355"

@@ -168,9 +168,30 @@ func (d *EnvironmentSettingsDataSource) Schema(ctx context.Context, req datasour
 				},
 			},
 			"privacy_and_security": schema.SingleNestedAttribute{
-				MarkdownDescription: "Privacy and Security settings. See the environment Privacy + Security settings for more details.",
+				MarkdownDescription: "Privacy and security settings returned by Dataverse.",
 				Optional:            true,
 				Attributes: map[string]schema.Attribute{
+					"blocked_mime_types": schema.SetAttribute{
+						MarkdownDescription: "Blocked MIME types. An allow list takes precedence over the block list.",
+						ElementType:         types.StringType,
+						Computed:            true,
+					},
+					"enable_content_security_policy": schema.BoolAttribute{
+						MarkdownDescription: "Enable Content Security Policy for model-driven apps.",
+						Computed:            true,
+					},
+					"enable_content_security_policy_for_canvas": schema.BoolAttribute{
+						MarkdownDescription: "Enable Content Security Policy for canvas apps.",
+						Computed:            true,
+					},
+					"report_script_errors": schema.StringAttribute{
+						MarkdownDescription: "Script error reporting preference: `NoPreference`, `AskForPermission`, `AutomaticallySend`, or `NeverSend`.",
+						Computed:            true,
+					},
+					"ip_based_storage_access_signature_mode": schema.StringAttribute{
+						MarkdownDescription: "Storage SAS IP restriction mode: `IpBindingOnly`, `IpFirewallOnly`, `IpBindingAndIpFirewall`, or `IpBindingOrIpFirewall`. This does not enable restrictions or configure IP ranges. See [SAS IP restrictions](https://learn.microsoft.com/power-platform/admin/security/data-storage#storage-shared-access-signature-sas-ip-restriction).",
+						Computed:            true,
+					},
 					"blocked_attachment_extensions": schema.SetAttribute{
 						ElementType:         types.StringType,
 						MarkdownDescription: "Blocked attachment extensions enforced at the environment level.",

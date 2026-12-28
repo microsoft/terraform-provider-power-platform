@@ -52,7 +52,13 @@ resource "powerplatform_environment_settings" "settings" {
     }
   }
   privacy_and_security = {
-    blocked_attachment_extensions = toset(["exe", "dll", "ps1"])
+    blocked_attachment_extensions             = toset(["exe", "dll", "ps1"])
+    blocked_mime_types                        = toset(["application/javascript", "text/xml"])
+    enable_content_security_policy            = true
+    enable_content_security_policy_for_canvas = true
+    report_script_errors                      = "NeverSend"
+    # Set only when storage SAS IP restrictions are in use.
+    # ip_based_storage_access_signature_mode = "IpBindingOnly"
   }
   product = {
     behavior_settings = {

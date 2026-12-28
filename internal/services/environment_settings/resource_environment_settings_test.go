@@ -11,12 +11,20 @@ import (
 
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/jarcoal/httpmock"
 	"github.com/microsoft/terraform-provider-power-platform/internal/mocks"
+	"github.com/stretchr/testify/require"
 )
 
-func registerStandardEnvironmentSettingsResponders(t *testing.T) *int {
+type settingsMock struct {
+	organization   map[string]any
+	privacyPatches []map[string]any
+}
+
+func registerStandardEnvironmentSettingsResponders(t *testing.T) *settingsMock {
 	t.Helper()
 	var organizations struct {
 		Value []map[string]any `json:"value"`
@@ -70,7 +78,7 @@ func registerStandardEnvironmentSettingsResponders(t *testing.T) *int {
 			}
 			return httpmock.NewStringResponse(http.StatusNoContent, ""), nil
 		})
-	patchCount := 0
+	mock := &settingsMock{organization: organization}
 	httpmock.RegisterResponder("PATCH", "https://00000000-0000-0000-0000-000000000001.crm4.dynamics.com/api/data/v9.0/organizations%2843f51247-aee6-ee11-9048-000d3a688755%29",
 		func(req *http.Request) (*http.Response, error) {
 			var payload map[string]any
@@ -89,10 +97,16 @@ func registerStandardEnvironmentSettingsResponders(t *testing.T) *int {
 			for field, value := range payload {
 				organization[field] = value
 			}
-			patchCount++
+			privacy := map[string]any{}
+			for _, key := range []string{"blockedattachments", "blockedmimetypes", "iscontentsecuritypolicyenabled", "iscontentsecuritypolicyenabledforcanvas", "reportscripterrors", "ipbasedstorageaccesssignaturemode"} {
+				if value, ok := payload[key]; ok {
+					privacy[key] = value
+				}
+			}
+			mock.privacyPatches = append(mock.privacyPatches, privacy)
 			return httpmock.NewStringResponse(http.StatusNoContent, ""), nil
 		})
-	return &patchCount
+	return mock
 }
 
 func TestUnitTestEnvironmentSettingsResource_StandardEnvironment_ProductUpdates(t *testing.T) {
@@ -108,7 +122,7 @@ func TestUnitTestEnvironmentSettingsResource_StandardEnvironment_ProductUpdates(
 		t.Run(testCase.name, func(t *testing.T) {
 			httpmock.Activate()
 			defer httpmock.DeactivateAndReset()
-			patchCount := registerStandardEnvironmentSettingsResponders(t)
+			mock := registerStandardEnvironmentSettingsResponders(t)
 
 			steps := []resource.TestStep{}
 			for _, enabled := range []bool{false, true} {
@@ -134,11 +148,126 @@ func TestUnitTestEnvironmentSettingsResource_StandardEnvironment_ProductUpdates(
 				ProtoV6ProviderFactories: mocks.TestUnitTestProtoV6ProviderFactories,
 				Steps:                    steps,
 			})
-			if *patchCount != 2 {
-				t.Errorf("expected create and update PATCH requests, got %d", *patchCount)
+			if len(mock.privacyPatches) != 2 || len(mock.privacyPatches[0])+len(mock.privacyPatches[1]) != 0 {
+				t.Errorf("expected no privacy settings in create and update PATCH requests, got %v", mock.privacyPatches)
 			}
 		})
 	}
+}
+
+func TestUnitTestEnvironmentSettingsResource_PrivacyLegacyState(t *testing.T) {
+	const resourceType = "powerplatform_environment_settings"
+	server, err := mocks.TestUnitTestProtoV6ProviderFactories["powerplatform"]()
+	require.NoError(t, err)
+	schemas, err := server.GetProviderSchema(t.Context(), &tfprotov6.GetProviderSchemaRequest{})
+	require.NoError(t, err)
+	schema := schemas.ResourceSchemas[resourceType]
+	require.Equal(t, int64(0), schema.Version)
+
+	// 4.3.0 stored only blocked_attachment_extensions in this object.
+	upgraded, err := server.UpgradeResourceState(t.Context(), &tfprotov6.UpgradeResourceStateRequest{
+		TypeName: resourceType,
+		Version:  0,
+		RawState: &tfprotov6.RawState{JSON: []byte(`{"privacy_and_security":{"blocked_attachment_extensions":["exe"]}}`)},
+	})
+	require.NoError(t, err)
+	require.Empty(t, upgraded.Diagnostics)
+	state, err := upgraded.UpgradedState.Unmarshal(schema.ValueType())
+	require.NoError(t, err)
+	var root, privacy map[string]tftypes.Value
+	require.NoError(t, state.As(&root))
+	require.NoError(t, root["privacy_and_security"].As(&privacy))
+	var extensions []tftypes.Value
+	require.NoError(t, privacy["blocked_attachment_extensions"].As(&extensions))
+	require.Equal(t, []tftypes.Value{tftypes.NewValue(tftypes.String, "exe")}, extensions)
+	for _, key := range []string{"blocked_mime_types", "enable_content_security_policy", "enable_content_security_policy_for_canvas", "report_script_errors", "ip_based_storage_access_signature_mode"} {
+		require.Contains(t, privacy, key)
+		require.True(t, privacy[key].IsNull(), key)
+	}
+}
+
+func TestUnitTestEnvironmentSettingsResource_PrivacyAndSecurity(t *testing.T) {
+	httpmock.Activate()
+	defer httpmock.DeactivateAndReset()
+	mock := registerStandardEnvironmentSettingsResponders(t)
+	delete(mock.organization, "iscontentsecuritypolicyenabledforcanvas")
+	mock.organization["reportscripterrors"] = float64(99)
+
+	const address = "powerplatform_environment_settings.settings"
+	const prefix = "privacy_and_security."
+	config := func(privacy string) string {
+		return fmt.Sprintf(`
+resource "powerplatform_environment_settings" "settings" {
+  environment_id = "00000000-0000-0000-0000-000000000001"
+  privacy_and_security = { %s }
+}
+data "powerplatform_environment_settings" "read" {
+  environment_id = powerplatform_environment_settings.settings.environment_id
+  depends_on = [powerplatform_environment_settings.settings]
+}`, privacy)
+	}
+	const full = `
+    blocked_mime_types = ["application/javascript", "text/xml"]
+    enable_content_security_policy = true
+    enable_content_security_policy_for_canvas = true
+    report_script_errors = "NeverSend"
+    ip_based_storage_access_signature_mode = "IpBindingOrIpFirewall"
+  `
+	resource.Test(t, resource.TestCase{
+		IsUnitTest:               true,
+		ProtoV6ProviderFactories: mocks.TestUnitTestProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: config(`blocked_mime_types = ["text/xml;text/plain"]`), ExpectError: regexp.MustCompile(`Specify\s+one\s+MIME\s+type`)},
+			{Config: config(`report_script_errors = "BadChoice"`), ExpectError: regexp.MustCompile("NoPreference")},
+			{Config: config(`ip_based_storage_access_signature_mode = "BadMode"`), ExpectError: regexp.MustCompile("IpBindingOnly")},
+			{Config: config(`blocked_attachment_extensions = ["exe"]`), Check: resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckNoResourceAttr(address, prefix+"enable_content_security_policy_for_canvas"),
+				resource.TestCheckNoResourceAttr(address, prefix+"report_script_errors"),
+			)},
+			{ResourceName: address, ImportState: true, ImportStateVerify: true},
+			{Config: config(`blocked_attachment_extensions = ["js"]`)},
+			{Config: config(full), Check: resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckResourceAttr(address, prefix+"blocked_mime_types.#", "2"),
+				resource.TestCheckTypeSetElemAttr(address, prefix+"blocked_mime_types.*", "text/xml"),
+				resource.TestCheckResourceAttr(address, prefix+"enable_content_security_policy", "true"),
+				resource.TestCheckResourceAttr(address, prefix+"enable_content_security_policy_for_canvas", "true"),
+				resource.TestCheckResourceAttr(address, prefix+"report_script_errors", "NeverSend"),
+				resource.TestCheckResourceAttr(address, prefix+"ip_based_storage_access_signature_mode", "IpBindingOrIpFirewall"),
+				resource.TestCheckResourceAttrPair("data.powerplatform_environment_settings.read", prefix+"blocked_mime_types.#", address, prefix+"blocked_mime_types.#"),
+				resource.TestCheckResourceAttrPair("data.powerplatform_environment_settings.read", prefix+"enable_content_security_policy", address, prefix+"enable_content_security_policy"),
+				resource.TestCheckResourceAttrPair("data.powerplatform_environment_settings.read", prefix+"enable_content_security_policy_for_canvas", address, prefix+"enable_content_security_policy_for_canvas"),
+				resource.TestCheckResourceAttrPair("data.powerplatform_environment_settings.read", prefix+"report_script_errors", address, prefix+"report_script_errors"),
+				resource.TestCheckResourceAttrPair("data.powerplatform_environment_settings.read", prefix+"ip_based_storage_access_signature_mode", address, prefix+"ip_based_storage_access_signature_mode"),
+			)},
+			{PreConfig: func() { mock.organization["reportscripterrors"] = float64(1) }, Config: config(full)},
+			{Config: config(`
+    blocked_mime_types = []
+    enable_content_security_policy = false
+    enable_content_security_policy_for_canvas = false
+    report_script_errors = "NoPreference"
+    ip_based_storage_access_signature_mode = "IpBindingOnly"
+  `)},
+			{Config: config(`report_script_errors = "AutomaticallySend"`)},
+			{Config: config(`
+    enable_content_security_policy_for_canvas = true
+    ip_based_storage_access_signature_mode = null
+  `)},
+			{Config: config(`ip_based_storage_access_signature_mode = "IpFirewallOnly"`)},
+		},
+	})
+	fullPatch := map[string]any{
+		"blockedmimetypes": "application/javascript;text/xml", "iscontentsecuritypolicyenabled": true,
+		"iscontentsecuritypolicyenabledforcanvas": true, "reportscripterrors": float64(3), "ipbasedstorageaccesssignaturemode": float64(3),
+	}
+	want := []map[string]any{
+		{"blockedattachments": "exe"}, {"blockedattachments": "js"}, fullPatch, fullPatch,
+		{"blockedmimetypes": "", "iscontentsecuritypolicyenabled": false, "iscontentsecuritypolicyenabledforcanvas": false,
+			"reportscripterrors": float64(0), "ipbasedstorageaccesssignaturemode": float64(0)},
+		{"reportscripterrors": float64(2)},
+		{"iscontentsecuritypolicyenabledforcanvas": true},
+		{"ipbasedstorageaccesssignaturemode": float64(1)},
+	}
+	require.Equal(t, want, mock.privacyPatches)
 }
 
 func TestAccTestEnvironmentSettingsResource_StandardEnvironment_ProductUpdates(t *testing.T) {
@@ -318,6 +447,7 @@ func TestAccTestEnvironmentSettingsResource_Validate_Create_Empty_Settings(t *te
 					resource.TestCheckResourceAttr("powerplatform_environment_settings.settings", "email.email_settings.max_upload_file_size_in_bytes", "5242880"),
 					// The platform manages the default list of blocked extensions, so only assert that the attribute is populated.
 					resource.TestCheckResourceAttrSet("powerplatform_environment_settings.settings", "privacy_and_security.blocked_attachment_extensions.#"),
+					resource.TestCheckResourceAttrSet("powerplatform_environment_settings.settings", "privacy_and_security.blocked_mime_types.#"),
 					resource.TestCheckResourceAttr("powerplatform_environment_settings.settings", "audit_and_logs.plugin_trace_log_setting", "Off"),
 					resource.TestCheckResourceAttr("powerplatform_environment_settings.settings", "product.behavior_settings.show_dashboard_cards_in_expanded_state", "false"),
 					resource.TestCheckResourceAttr("powerplatform_environment_settings.settings", "product.features.power_apps_component_framework_for_canvas_apps", "false"),
