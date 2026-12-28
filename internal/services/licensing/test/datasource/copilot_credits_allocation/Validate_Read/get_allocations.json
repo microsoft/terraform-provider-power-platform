@@ -1,0 +1,17 @@
+{
+  "environmentId": "00000000-0000-0000-0000-000000000001",
+  "currencyAllocations": [
+    {
+      "allocated": 100,
+      "autoAllocated": 0,
+      "currencyType": "MCSMessages",
+      "enforcementRules": [{ "ruleType": "TenantPool", "enabled": true }]
+    },
+    {
+      "allocated": 25,
+      "autoAllocated": 0,
+      "currencyType": "MCSSessions",
+      "enforcementRules": [{ "ruleType": "TenantPool", "enabled": false }]
+    }
+  ]
+}

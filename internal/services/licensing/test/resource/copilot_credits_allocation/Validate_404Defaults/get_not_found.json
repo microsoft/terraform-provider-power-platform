@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "NotFound",
+    "message": "No allocation has been configured for this environment."
+  }
+}
