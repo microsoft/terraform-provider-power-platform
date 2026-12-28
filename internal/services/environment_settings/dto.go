@@ -95,6 +95,11 @@ type environmentOrgSettingsValueDto struct {
 type environmentOrgSettingsDto struct {
 	MaxUploadFileSize                                    *int64  `json:"maxuploadfilesize,omitempty"`
 	BlockedAttachments                                   *string `json:"blockedattachments,omitempty"`
+	BlockedMimeTypes                                     *string `json:"blockedmimetypes,omitempty"`
+	IsContentSecurityPolicyEnabled                       *bool   `json:"iscontentsecuritypolicyenabled,omitempty"`
+	IsContentSecurityPolicyEnabledForCanvas              *bool   `json:"iscontentsecuritypolicyenabledforcanvas,omitempty"`
+	ReportScriptErrors                                   *int    `json:"reportscripterrors,omitempty"`
+	IPBasedStorageAccessSignatureMode                    *int    `json:"ipbasedstorageaccesssignaturemode,omitempty"`
 	PluginTraceLogSetting                                *int64  `json:"plugintracelogsetting,omitempty"`
 	IsAuditEnabled                                       *bool   `json:"isauditenabled,omitempty"`
 	IsUserAccessAuditEnabled                             *bool   `json:"isuseraccessauditenabled,omitempty"`

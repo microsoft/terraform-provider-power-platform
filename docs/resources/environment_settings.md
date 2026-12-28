@@ -67,7 +67,13 @@ resource "powerplatform_environment_settings" "settings" {
     }
   }
   privacy_and_security = {
-    blocked_attachment_extensions = toset(["exe", "dll", "ps1"])
+    blocked_attachment_extensions             = toset(["exe", "dll", "ps1"])
+    blocked_mime_types                        = toset(["application/javascript", "text/xml"])
+    enable_content_security_policy            = true
+    enable_content_security_policy_for_canvas = true
+    report_script_errors                      = "NeverSend"
+    # Set only when storage SAS IP restrictions are in use.
+    # ip_based_storage_access_signature_mode = "IpBindingOnly"
   }
   product = {
     behavior_settings = {
@@ -114,7 +120,7 @@ resource "powerplatform_environment_settings" "settings" {
 
 - `audit_and_logs` (Attributes) Audit and Logs (see [below for nested schema](#nestedatt--audit_and_logs))
 - `email` (Attributes) Email (see [below for nested schema](#nestedatt--email))
-- `privacy_and_security` (Attributes) Privacy and Security settings. See the environment Privacy + Security settings for more details. (see [below for nested schema](#nestedatt--privacy_and_security))
+- `privacy_and_security` (Attributes) Privacy and security settings. Only explicitly configured values are sent to Dataverse. Omit or set a field to null to leave its current value unchanged. When passing these settings between environments, select individual fields rather than copying the entire object, which includes service defaults. (see [below for nested schema](#nestedatt--privacy_and_security))
 - `product` (Attributes) Product (see [below for nested schema](#nestedatt--product))
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
 
@@ -164,6 +170,11 @@ Optional:
 Optional:
 
 - `blocked_attachment_extensions` (Set of String) Blocked attachment extensions enforced at the environment level.
+- `blocked_mime_types` (Set of String) Blocked MIME types. An allow list takes precedence over the block list. Set to an empty set to clear the list.
+- `enable_content_security_policy` (Boolean) Enable Content Security Policy for model-driven apps.
+- `enable_content_security_policy_for_canvas` (Boolean) Enable Content Security Policy for canvas apps.
+- `ip_based_storage_access_signature_mode` (String) Storage SAS IP restriction mode: `IpBindingOnly`, `IpFirewallOnly`, `IpBindingAndIpFirewall`, or `IpBindingOrIpFirewall`. This does not enable restrictions or configure IP ranges. See [SAS IP restrictions](https://learn.microsoft.com/power-platform/admin/security/data-storage#storage-shared-access-signature-sas-ip-restriction).
+- `report_script_errors` (String) Script error reporting preference: `NoPreference`, `AskForPermission`, `AutomaticallySend`, or `NeverSend`.
 
 
 <a id="nestedatt--product"></a>

@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
@@ -180,7 +181,7 @@ func convertFromEnvironmentSettingsModel(ctx context.Context, environmentSetting
 	if err := convertFromEnvironmentEmailSettings(ctx, environmentSettingsModel, environmentSettings.OrgSettings); err != nil {
 		return nil, err
 	}
-	if err := convertFromEnvironmentPrivacyAndSecuritySettings(ctx, environmentSettingsModel, environmentSettings.OrgSettings); err != nil {
+	if err := convertFromEnvironmentPrivacyAndSecuritySettings(environmentSettingsModel.PrivacyAndSecurity, config.PrivacyAndSecurity, environmentSettings.OrgSettings); err != nil {
 		return nil, err
 	}
 	if err := convertFromEnvironmentBehaviorSettings(ctx, environmentSettingsModel, environmentSettings.OrgSettings); err != nil {
@@ -221,29 +222,89 @@ func convertFromEnvironmentEmailSettings(ctx context.Context, environmentSetting
 	return nil
 }
 
-func convertFromEnvironmentPrivacyAndSecuritySettings(_ context.Context, environmentSettings EnvironmentSettingsResourceModel, environmentSettingsDto *environmentOrgSettingsDto) error {
-	privacyAndSecurity := environmentSettings.PrivacyAndSecurity
-	if privacyAndSecurity.IsNull() || privacyAndSecurity.IsUnknown() {
+// The indexes are the numeric Dataverse choice values.
+var reportScriptErrors = []string{"NoPreference", "AskForPermission", "AutomaticallySend", "NeverSend"}
+var storageSignatureModes = []string{"IpBindingOnly", "IpFirewallOnly", "IpBindingAndIpFirewall", "IpBindingOrIpFirewall"}
+
+func convertFromEnvironmentPrivacyAndSecuritySettings(plan, config types.Object, dto *environmentOrgSettingsDto) error {
+	if !helpers.IsKnown(config) || !helpers.IsKnown(plan) {
 		return nil
 	}
 
-	blockedAttachmentExtensions := privacyAndSecurity.Attributes()["blocked_attachment_extensions"]
-	if blockedAttachmentExtensions == nil || !helpers.IsKnown(blockedAttachmentExtensions) {
-		// The attribute was omitted from the configuration (or is not yet known), so it must be
-		// left out of the PATCH entirely to avoid clearing the server-side setting.
-		return nil
+	// Computed siblings can be known in the plan after refresh. Only configuration
+	// establishes ownership; use the planned value to respect ignore_changes.
+	planned := plan.Attributes()
+	for name, configured := range config.Attributes() {
+		value := planned[name]
+		if !helpers.IsKnown(configured) || value == nil || !helpers.IsKnown(value) {
+			continue
+		}
+		switch name {
+		case "blocked_attachment_extensions", "blocked_mime_types":
+			joined, err := joinBlockedValues(configured, value)
+			if err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+			if name == "blocked_mime_types" {
+				dto.BlockedMimeTypes = joined
+			} else {
+				dto.BlockedAttachments = joined
+			}
+		case "enable_content_security_policy", "enable_content_security_policy_for_canvas":
+			enabled, ok := value.(types.Bool)
+			if !ok {
+				return fmt.Errorf("expected a boolean for %s, got %T", name, value)
+			}
+			if name == "enable_content_security_policy" {
+				dto.IsContentSecurityPolicyEnabled = enabled.ValueBoolPointer()
+			} else {
+				dto.IsContentSecurityPolicyEnabledForCanvas = enabled.ValueBoolPointer()
+			}
+		case "report_script_errors", "ip_based_storage_access_signature_mode":
+			choice, ok := value.(types.String)
+			if !ok {
+				return fmt.Errorf("expected a string for %s, got %T", name, value)
+			}
+			choices, target := reportScriptErrors, &dto.ReportScriptErrors
+			if name == "ip_based_storage_access_signature_mode" {
+				choices, target = storageSignatureModes, &dto.IPBasedStorageAccessSignatureMode
+			}
+			code := slices.Index(choices, choice.ValueString())
+			if code < 0 {
+				return fmt.Errorf("invalid value for %s: %s", name, value)
+			}
+			*target = &code
+		default:
+			return fmt.Errorf("unexpected privacy setting %s", name)
+		}
 	}
-
-	setValue, ok := blockedAttachmentExtensions.(basetypes.SetValue)
-	if !ok {
-		return fmt.Errorf("failed to convert blocked attachment extensions to SetValue, got %T: %+v", blockedAttachmentExtensions, blockedAttachmentExtensions)
-	}
-
-	// An explicitly empty set intentionally clears the setting by sending an empty string.
-	value := strings.Join(helpers.SetToStringSlice(setValue), ";")
-	environmentSettingsDto.BlockedAttachments = &value
-
 	return nil
+}
+
+func joinBlockedValues(config, plan attr.Value) (*string, error) {
+	configured, configOK := config.(types.Set)
+	planned, planOK := plan.(types.Set)
+	if !configOK || !planOK {
+		return nil, errors.New("expected a set of strings")
+	}
+	for _, item := range append(configured.Elements(), planned.Elements()...) {
+		if item.IsUnknown() {
+			return nil, nil
+		}
+		if item.IsNull() {
+			return nil, errors.New("list must not contain null values")
+		}
+	}
+	// An explicitly configured empty set clears the list.
+	joined := strings.Join(helpers.SetToStringSlice(planned), ";")
+	return &joined, nil
+}
+
+func privacyChoice(code *int, choices []string) types.String {
+	if code == nil || *code < 0 || *code >= len(choices) {
+		return types.StringNull()
+	}
+	return types.StringValue(choices[*code])
 }
 
 func convertFromEnvironmentBehaviorSettings(ctx context.Context, environmentSettings EnvironmentSettingsResourceModel, environmentSettingsDto *environmentOrgSettingsDto) error {
@@ -467,7 +528,21 @@ func convertFromEnvironmentSettingsDto[T EnvironmentSettingsResourceModel | Envi
 		"max_upload_file_size_in_bytes": types.Int64Type,
 	}
 
-	blockedAttachmentExtensions := convertBlockedAttachmentsToSetValues(environmentOrgSettingsDto.BlockedAttachments)
+	privacyAndSecurity := types.ObjectValueMust(map[string]attr.Type{
+		"blocked_attachment_extensions":             types.SetType{ElemType: types.StringType},
+		"blocked_mime_types":                        types.SetType{ElemType: types.StringType},
+		"enable_content_security_policy":            types.BoolType,
+		"enable_content_security_policy_for_canvas": types.BoolType,
+		"report_script_errors":                      types.StringType,
+		"ip_based_storage_access_signature_mode":    types.StringType,
+	}, map[string]attr.Value{
+		"blocked_attachment_extensions":             types.SetValueMust(types.StringType, splitBlockedValues(environmentOrgSettingsDto.BlockedAttachments)),
+		"blocked_mime_types":                        types.SetValueMust(types.StringType, splitBlockedValues(environmentOrgSettingsDto.BlockedMimeTypes)),
+		"enable_content_security_policy":            types.BoolPointerValue(environmentOrgSettingsDto.IsContentSecurityPolicyEnabled),
+		"enable_content_security_policy_for_canvas": types.BoolPointerValue(environmentOrgSettingsDto.IsContentSecurityPolicyEnabledForCanvas),
+		"report_script_errors":                      privacyChoice(environmentOrgSettingsDto.ReportScriptErrors, reportScriptErrors),
+		"ip_based_storage_access_signature_mode":    privacyChoice(environmentOrgSettingsDto.IPBasedStorageAccessSignatureMode, storageSignatureModes),
+	})
 
 	attrValuesEmailProperties := map[string]attr.Value{
 		"email_settings": types.ObjectValueMust(attrEmailSettingsObject, map[string]attr.Value{
@@ -477,10 +552,6 @@ func convertFromEnvironmentSettingsDto[T EnvironmentSettingsResourceModel | Envi
 
 	attrTypesEmailObject := map[string]attr.Type{
 		"email_settings": types.ObjectType{AttrTypes: attrEmailSettingsObject},
-	}
-
-	attrTypesPrivacyAndSecurityObject := map[string]attr.Type{
-		"blocked_attachment_extensions": types.SetType{ElemType: types.StringType},
 	}
 
 	attrBahaviorSettingsObject := map[string]attr.Type{
@@ -584,23 +655,19 @@ func convertFromEnvironmentSettingsDto[T EnvironmentSettingsResourceModel | Envi
 	switch any(environmentSettings).(type) {
 	case EnvironmentSettingsResourceModel:
 		environmentSettings, ok = any(EnvironmentSettingsResourceModel{
-			Timeouts:     timeout,
-			AuditAndLogs: types.ObjectValueMust(attrTypesAuditAndLogsObject, attrValuesAuditAndLogsProperties),
-			Email:        types.ObjectValueMust(attrTypesEmailObject, attrValuesEmailProperties),
-			PrivacyAndSecurity: types.ObjectValueMust(attrTypesPrivacyAndSecurityObject, map[string]attr.Value{
-				"blocked_attachment_extensions": types.SetValueMust(types.StringType, blockedAttachmentExtensions),
-			}),
-			Product: types.ObjectValueMust(attrTypesProductObject, attrValuesProductProperties),
+			Timeouts:           timeout,
+			AuditAndLogs:       types.ObjectValueMust(attrTypesAuditAndLogsObject, attrValuesAuditAndLogsProperties),
+			Email:              types.ObjectValueMust(attrTypesEmailObject, attrValuesEmailProperties),
+			PrivacyAndSecurity: privacyAndSecurity,
+			Product:            types.ObjectValueMust(attrTypesProductObject, attrValuesProductProperties),
 		}).(T)
 	case EnvironmentSettingsDataSourceModel:
 		environmentSettings, ok = any(EnvironmentSettingsDataSourceModel{
-			Timeouts:     timeout,
-			AuditAndLogs: types.ObjectValueMust(attrTypesAuditAndLogsObject, attrValuesAuditAndLogsProperties),
-			Email:        types.ObjectValueMust(attrTypesEmailObject, attrValuesEmailProperties),
-			PrivacyAndSecurity: types.ObjectValueMust(attrTypesPrivacyAndSecurityObject, map[string]attr.Value{
-				"blocked_attachment_extensions": types.SetValueMust(types.StringType, blockedAttachmentExtensions),
-			}),
-			Product: types.ObjectValueMust(attrTypesProductObject, attrValuesProductProperties),
+			Timeouts:           timeout,
+			AuditAndLogs:       types.ObjectValueMust(attrTypesAuditAndLogsObject, attrValuesAuditAndLogsProperties),
+			Email:              types.ObjectValueMust(attrTypesEmailObject, attrValuesEmailProperties),
+			PrivacyAndSecurity: privacyAndSecurity,
+			Product:            types.ObjectValueMust(attrTypesProductObject, attrValuesProductProperties),
 		}).(T)
 	default:
 		return environmentSettings, fmt.Errorf("unexpected type %T", environmentSettings)
@@ -611,20 +678,19 @@ func convertFromEnvironmentSettingsDto[T EnvironmentSettingsResourceModel | Envi
 	return environmentSettings, nil
 }
 
-// convertBlockedAttachmentsToSetValues splits the API's semicolon-separated blocked attachments
-// string into set element values, trimming whitespace around tokens and skipping empty tokens
-// (e.g. from trailing semicolons or "exe; dll;").
-func convertBlockedAttachmentsToSetValues(blockedAttachments *string) []attr.Value {
+func splitBlockedValues(input *string) []attr.Value {
 	values := []attr.Value{}
-	if blockedAttachments == nil {
+	if input == nil {
 		return values
 	}
-	for _, extension := range strings.Split(*blockedAttachments, ";") {
-		extension = strings.TrimSpace(extension)
-		if extension == "" {
+	seen := make(map[string]bool)
+	for item := range strings.SplitSeq(*input, ";") {
+		item = strings.TrimSpace(item)
+		if item == "" || seen[item] {
 			continue
 		}
-		values = append(values, types.StringValue(extension))
+		seen[item] = true
+		values = append(values, types.StringValue(item))
 	}
 	return values
 }
