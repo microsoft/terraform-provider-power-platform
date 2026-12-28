@@ -100,6 +100,37 @@ func TestUnitEnterRequestContext_DataSourceRead_AppliesReadTimeout(t *testing.T)
 	require.WithinDuration(t, time.Now().Add(2*time.Minute), deadline, 5*time.Second)
 }
 
+func TestUnitEnterRequestContext_ResourceDeleteTimeout(t *testing.T) {
+	ctx := context.Background()
+	attribute := timeouts.Attributes(ctx, timeouts.Opts{Delete: true})
+	valueType := attribute.GetType().TerraformType(ctx)
+	root := tftypes.Object{AttributeTypes: map[string]tftypes.Type{"timeouts": valueType}}
+	for _, tc := range []struct {
+		name            string
+		resourceDefault time.Duration
+		configured      any
+		want            time.Duration
+	}{
+		{"shared", 0, nil, constants.DEFAULT_RESOURCE_OPERATION_TIMEOUT_IN_MINUTES},
+		{"resource", 150 * time.Minute, nil, 150 * time.Minute},
+		{"configured", 150 * time.Minute, "2m", 2 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := resource.DeleteRequest{State: tfsdk.State{
+				Schema: resourceschema.Schema{Attributes: map[string]resourceschema.Attribute{"timeouts": attribute}},
+				Raw: tftypes.NewValue(root, map[string]tftypes.Value{
+					"timeouts": tftypes.NewValue(valueType, map[string]tftypes.Value{"delete": tftypes.NewValue(tftypes.String, tc.configured)}),
+				}),
+			}}
+			ctx, exit := helpers.EnterRequestContext(ctx, helpers.TypeInfo{TypeName: "test", DefaultDeleteTimeout: tc.resourceDefault}, req)
+			defer exit()
+			deadline, ok := ctx.Deadline()
+			require.True(t, ok)
+			require.WithinDuration(t, time.Now().Add(tc.want), deadline, 5*time.Second)
+		})
+	}
+}
+
 // createTimeoutRequest builds a resource create request whose configuration sets `timeouts.create`
 // to create, or leaves it unset when create is null.
 func createTimeoutRequest(ctx context.Context, create tftypes.Value) resource.CreateRequest {

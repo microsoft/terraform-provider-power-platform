@@ -101,6 +101,7 @@ func TestUnitPowerPlatformProviderHasChildResources_Basic(t *testing.T) {
 		tenant_settings.NewTenantSettingsResource(),
 		managed_environment.NewManagedEnvironmentResource(),
 		managedsolution.NewManagedSolutionResource(),
+		languages.NewEnvironmentLanguageResource(),
 		environmentvariable.NewEnvironmentVariableResource(),
 		licensing.NewBillingPolicyResource(),
 		licensing.NewBillingPolicyEnvironmentResource(),

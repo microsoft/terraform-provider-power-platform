@@ -1,0 +1,5 @@
+kind: added
+body: New resource `powerplatform_environment_language` to manage additional Dataverse languages.
+time: 2026-12-28T08:45:03.36056797Z
+custom:
+    Issue: "1354"

@@ -3,6 +3,32 @@
 
 package languages
 
+type provisionedLanguagesDto struct {
+	Codes []int64 `json:"RetrieveProvisionedLanguages"`
+}
+
+type provisionLanguageDto struct {
+	Language int64 `json:"Language"`
+}
+
+type provisionLanguageResponseDto struct {
+	AsyncOperationID string `json:"AsyncOperationId"`
+}
+
+type pendingLanguagesDto struct {
+	Value []provisionLanguageResponseDto `json:"value"`
+}
+
+type languageOperationDto struct {
+	State  *int `json:"statecode"`
+	Status *int `json:"statuscode"`
+}
+
+type deprovisionLanguageDto struct {
+	Language            int64 `json:"Language"`
+	CleanupLanguageRows bool  `json:"CleanupLanguageRows"`
+}
+
 type languagesArrayDto struct {
 	Value []languageDto `json:"value"`
 }

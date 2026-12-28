@@ -17,6 +17,8 @@ type TypeInfo struct {
 	// DefaultCreateTimeout replaces constants.DEFAULT_RESOURCE_OPERATION_TIMEOUT_IN_MINUTES as the
 	// create timeout of a resource whose configuration sets none. Zero keeps the shared default.
 	DefaultCreateTimeout time.Duration
+	// DefaultDeleteTimeout overrides the shared delete timeout when the configuration sets none.
+	DefaultDeleteTimeout time.Duration
 }
 
 // FullTypeName returns the full type name in the format provider_type.

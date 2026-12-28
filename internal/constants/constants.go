@@ -148,6 +148,7 @@ const (
 
 const (
 	DATAVERSE_API_VERSION     = "v9.2"
+	DATAVERSE_API_PATH        = "/api/data/" + DATAVERSE_API_VERSION + "/"
 	HEADER_ODATA_ENTITY_ID    = "Odata-Entityid"
 	HEADER_LOCATION           = "Location"
 	HEADER_OPERATION_LOCATION = "Operation-Location"
@@ -175,6 +176,24 @@ const (
 // PROTECTION_LEVEL_STANDARD is the governance configuration protection level of a
 // managed environment. Anything else (for example "Basic") is not managed.
 const PROTECTION_LEVEL_STANDARD = "Standard"
+
+// Nonstandard HTTP status: the client disconnected, possibly after submission.
+const HTTP_STATUS_CLIENT_CLOSED_REQUEST = 499
+
+// Dataverse asyncoperation statecode and statuscode values.
+const (
+	DATAVERSE_ASYNC_OPERATION_STATE_COMPLETED  = 3
+	DATAVERSE_ASYNC_OPERATION_STATUS_SUCCEEDED = 30
+	DATAVERSE_ASYNC_OPERATION_STATUS_FAILED    = 31
+	DATAVERSE_ASYNC_OPERATION_STATUS_CANCELED  = 32
+)
+
+// Allow one minute after the initial read for a queued job or the installed
+// language to become visible. Running jobs are bounded by the create timeout.
+const (
+	ENVIRONMENT_LANGUAGE_POLL_INTERVAL          = 15 * time.Second
+	ENVIRONMENT_LANGUAGE_VISIBILITY_MAX_RETRIES = 4
+)
 
 // The BAP read endpoint is eventually consistent with the regional lifecycle operation that applies
 // generative AI settings, so the values are re-read until they converge.

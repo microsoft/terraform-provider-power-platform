@@ -408,6 +408,7 @@ func (p *PowerPlatformProvider) Resources(ctx context.Context) []func() resource
 		func() resource.Resource { return tenant_settings.NewTenantSettingsResource() },
 		func() resource.Resource { return managed_environment.NewManagedEnvironmentResource() },
 		func() resource.Resource { return managedsolution.NewManagedSolutionResource() },
+		func() resource.Resource { return languages.NewEnvironmentLanguageResource() },
 		func() resource.Resource { return environmentvariable.NewEnvironmentVariableResource() },
 		func() resource.Resource { return licensing.NewBillingPolicyEnvironmentResource() },
 		func() resource.Resource { return licensing.NewBillingPolicyResource() },
