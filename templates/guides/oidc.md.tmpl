@@ -123,7 +123,7 @@ Whether using OIDC with a generic token, GitHub Action, or Azure DevOps Pipeline
 
 ### Generic OIDC token
 
-With `use_oidc = true`, if you specify an Azure DevOps service connection ID through `azdo_service_connection_id` or `POWER_PLATFORM_AZDO_SERVICE_CONNECTION_ID`, the provider uses Azure DevOps workload identity federation and ignores any supplied ID token or token file.
+With `use_oidc = true`, if you specify an Azure DevOps service connection ID through `azdo_service_connection_id` or `POWER_PLATFORM_AZDO_SERVICE_CONNECTION_ID`, the provider uses Azure DevOps workload identity federation. If you also supply an ID token or token file, the provider ignores it and issues a warning. To use the supplied token instead, remove the service connection ID.
 
 Without a service connection ID, the provider looks for an ID token in this order:
 

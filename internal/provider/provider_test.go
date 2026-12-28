@@ -10,7 +10,10 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	framework "github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	test "github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/jarcoal/httpmock"
 	"github.com/microsoft/terraform-provider-power-platform/internal/mocks"
@@ -191,6 +194,78 @@ func TestUnitPowerPlatformProvider_Validate_Telementry_Optout_Is_True(t *testing
 			},
 		},
 	})
+}
+
+func TestUnitPowerPlatformProvider_OidcAssertionWarning(t *testing.T) {
+	const (
+		connectionID = "dummy-connection"
+		token        = "dummy-assertion"
+		file         = "/dummy/token-file"
+	)
+	for _, tc := range []struct {
+		name          string
+		hcl           map[string]string
+		envConnection string
+		envToken      string
+		envFile       string
+		useCLI        bool
+		wantWarning   bool
+	}{
+		{name: "direct token", hcl: map[string]string{"azdo_service_connection_id": connectionID, "oidc_token": token}, wantWarning: true},
+		{name: "file from environment", hcl: map[string]string{"azdo_service_connection_id": connectionID}, envFile: file, wantWarning: true},
+		{name: "connection from environment", hcl: map[string]string{"oidc_token_file_path": file}, envConnection: connectionID, wantWarning: true},
+		{name: "token from environment", envConnection: connectionID, envToken: token, wantWarning: true},
+		{name: "both from environment", envConnection: connectionID, envToken: token, envFile: file, wantWarning: true},
+		{name: "pipeline request token only", envConnection: connectionID},
+		{name: "generic OIDC", envToken: token, envFile: file},
+		{name: "empty HCL token overrides environment", hcl: map[string]string{"oidc_token": ""}, envConnection: connectionID, envToken: token},
+		{name: "CLI takes precedence", useCLI: true, envConnection: connectionID, envToken: token},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("POWER_PLATFORM_AZDO_SERVICE_CONNECTION_ID", tc.envConnection)
+			t.Setenv("ARM_OIDC_TOKEN", tc.envToken)
+			t.Setenv("ARM_OIDC_TOKEN_FILE_PATH", tc.envFile)
+			t.Setenv("ARM_OIDC_REQUEST_TOKEN", "dummy-request")
+			t.Setenv("ARM_OIDC_REQUEST_URL", "https://dummy.invalid/request")
+
+			ctx := t.Context()
+			p, ok := provider.NewPowerPlatformProvider(ctx)().(*provider.PowerPlatformProvider)
+			require.True(t, ok)
+			var schema framework.SchemaResponse
+			p.Schema(ctx, framework.SchemaRequest{}, &schema)
+			object, ok := schema.Schema.Type().TerraformType(ctx).(tftypes.Object)
+			require.True(t, ok)
+			attrs := make(map[string]tftypes.Value)
+			for name, typ := range object.AttributeTypes {
+				attrs[name] = tftypes.NewValue(typ, nil)
+			}
+			attrs["use_oidc"] = tftypes.NewValue(tftypes.Bool, true)
+			attrs["use_cli"] = tftypes.NewValue(tftypes.Bool, tc.useCLI)
+			attrs["use_dev_cli"] = tftypes.NewValue(tftypes.Bool, false)
+			attrs["client_id"] = tftypes.NewValue(tftypes.String, "dummy-client")
+			attrs["tenant_id"] = tftypes.NewValue(tftypes.String, "dummy-tenant")
+			for name, value := range tc.hcl {
+				attrs[name] = tftypes.NewValue(tftypes.String, value)
+			}
+			req := framework.ConfigureRequest{Config: tfsdk.Config{Schema: schema.Schema, Raw: tftypes.NewValue(object, attrs)}}
+			var resp framework.ConfigureResponse
+			p.Configure(ctx, req, &resp)
+			require.False(t, resp.Diagnostics.HasError())
+			if !tc.wantWarning {
+				require.Empty(t, resp.Diagnostics)
+				return
+			}
+
+			require.True(t, p.Config.IsAzDOWorkloadIdentityFederationProvided())
+			require.Equal(t, "dummy-request", p.Config.OidcRequestToken)
+			require.Len(t, resp.Diagnostics.Warnings(), 1)
+			warning := resp.Diagnostics[0]
+			require.Equal(t, "OIDC token or token file ignored", warning.Summary())
+			for _, value := range []string{connectionID, token, file, "dummy-client", "dummy-tenant", "dummy-request", "dummy.invalid"} {
+				require.NotContains(t, warning.Detail(), value)
+			}
+		})
+	}
 }
 
 func TestUnitPowerPlatformProvider_PartnerId_Valid(t *testing.T) {
