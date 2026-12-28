@@ -5,6 +5,7 @@ subcategory: ""
 description: |-
   Manages one additional Dataverse language https://learn.microsoft.com/power-platform/admin/enable-languages. If the language is already installed, Terraform adopts it without reinstalling it. Destroying the resource removes the language, including an adopted language. Create and delete each default to a 150-minute timeout. A timed-out installation may continue in Dataverse; check its status before applying again.
   The provider coordinates installations per environment within one provider process. After a restart, it checks Dataverse for pending and recently completed jobs and allows up to one minute for the language list to catch up. A job name does not identify its language. There is no lock across processes: avoid concurrent applies against the same environment and verify uncertain submissions in Dataverse before retrying.
+  After an ambiguous removal, Terraform records the uncertainty in private state. If the language is still listed, destroy stops rather than submitting a second removal. Check Dataverse before retrying. If you confirm that the request failed and no work is pending, remove the state binding and re-import the installed language before attempting removal again. Refresh and destroy release a binding if the database is gone or the language has become the base language.
 ---
 
 # powerplatform_environment_language (Resource)
@@ -12,6 +13,8 @@ description: |-
 Manages one additional [Dataverse language](https://learn.microsoft.com/power-platform/admin/enable-languages). If the language is already installed, Terraform adopts it without reinstalling it. Destroying the resource removes the language, including an adopted language. Create and delete each default to a 150-minute timeout. A timed-out installation may continue in Dataverse; check its status before applying again.
 
 The provider coordinates installations per environment within one provider process. After a restart, it checks Dataverse for pending and recently completed jobs and allows up to one minute for the language list to catch up. A job name does not identify its language. There is no lock across processes: avoid concurrent applies against the same environment and verify uncertain submissions in Dataverse before retrying.
+
+After an ambiguous removal, Terraform records the uncertainty in private state. If the language is still listed, destroy stops rather than submitting a second removal. Check Dataverse before retrying. If you confirm that the request failed and no work is pending, remove the state binding and re-import the installed language before attempting removal again. Refresh and destroy release a binding if the database is gone or the language has become the base language.
 
 ## Example Usage
 
@@ -49,7 +52,7 @@ resource "powerplatform_environment_language" "german" {
 ### Required
 
 - `environment_id` (String) ID of the environment with Dataverse. Changing this replaces the resource.
-- `language_code` (Number) Locale ID (LCID) from `powerplatform_languages` for the environment's location. The base language cannot be managed. Changing this replaces the resource.
+- `language_code` (Number) Locale ID (LCID) from `powerplatform_languages` for the environment's location or macro region. If the environment omits its macro region, the provider looks it up by environment ID rather than guessing from the datacenter. The base language cannot be managed. Changing this replaces the resource.
 
 ### Optional
 

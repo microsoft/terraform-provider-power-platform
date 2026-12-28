@@ -129,11 +129,11 @@ func (c *client) provisionWhenIdle(ctx context.Context, host string, plan Resour
 			}
 			target := job.code
 			settled = job.id
-			if err := c.waitForSubmission(ctx, host, job); err != nil {
+			err := c.waitForSubmission(ctx, host, job)
+			// A terminal result belongs to the submitted LCID. Other
+			// requests must recheck the environment, even after failure.
+			if target == code || (err != nil && !terminalLanguageFailure(err)) {
 				return err
-			}
-			if target == code {
-				return nil
 			}
 			continue
 		}
@@ -190,7 +190,7 @@ func (c *client) settleLanguageJob(ctx context.Context, host string, blocking la
 	} else {
 		err = c.confirmLanguage(ctx, host, target)
 	}
-	if job.code == 0 && errors.Is(err, errLanguageNotVisible) {
+	if job.code == 0 && (errors.Is(err, errLanguageNotVisible) || terminalLanguageFailure(err)) {
 		return false, nil
 	}
 	if err != nil || target != code {
@@ -214,12 +214,16 @@ func (c *client) blockingLanguageJob(ctx context.Context, host, settled string) 
 	return languageJob{id: id}, err
 }
 
+func terminalLanguageFailure(err error) bool {
+	return errors.Is(err, errLanguageFailed) || errors.Is(err, errLanguageCanceled)
+}
+
 // A no-wait caller can only proceed past a failed or canceled job,
 // and must recheck before submitting.
 func (c *client) checkNoWaitSubmission(ctx context.Context, host string, job *installation) error {
 	_, err := c.languageJobSucceeded(ctx, host, job.id)
 	switch {
-	case errors.Is(err, errLanguageFailed), errors.Is(err, errLanguageCanceled):
+	case terminalLanguageFailure(err):
 		job.code, job.id = 0, ""
 		return nil
 	case err == nil, languageJobNotFound(err):
@@ -234,7 +238,7 @@ func (c *client) checkNoWaitSubmission(ctx context.Context, host string, job *in
 // explicit terminal failure. In particular a timeout is not a failed job.
 func (c *client) waitForSubmission(ctx context.Context, host string, job *installation) error {
 	err := c.waitForLanguage(ctx, host, job.id, job.code)
-	if err == nil || errors.Is(err, errLanguageFailed) || errors.Is(err, errLanguageCanceled) {
+	if err == nil || terminalLanguageFailure(err) {
 		job.code, job.id = 0, ""
 	}
 	return err

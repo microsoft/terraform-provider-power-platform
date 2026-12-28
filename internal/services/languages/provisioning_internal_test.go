@@ -41,6 +41,7 @@ func provisionFixture() (env, base string) {
 	base = instance + "/api/data/v9.2/"
 	const bap = "https://api.bap.microsoft.com/providers/Microsoft.BusinessAppPlatform/"
 	httpmock.RegisterResponder("GET", bap+"scopes/admin/environments/"+env, httpmock.NewStringResponder(200, `{"location":"unitedstates","properties":{"linkedEnvironmentMetadata":{"baseLanguage":1033,"instanceUrl":"`+instance+`"}}}`))
+	httpmock.RegisterResponder("GET", bap+"locations", httpmock.NewStringResponder(200, `{"tenantProvisioningMode":"region"}`))
 	httpmock.RegisterResponder("GET", bap+"locations/unitedstates/environmentLanguages", httpmock.NewStringResponder(200, `{"value":[{"properties":{"localeId":1031}},{"properties":{"localeId":1036}}]}`))
 	httpmock.RegisterResponder("GET", base+"RetrieveProvisionedLanguages%28%29", httpmock.NewStringResponder(200, `{"RetrieveProvisionedLanguages":[1033]}`))
 	httpmock.RegisterResponder("GET", base+"asyncoperations", httpmock.NewStringResponder(200, `{"value":[]}`))

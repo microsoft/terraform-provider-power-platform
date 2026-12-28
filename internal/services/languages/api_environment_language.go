@@ -21,33 +21,79 @@ import (
 	"github.com/microsoft/terraform-provider-power-platform/internal/services/environment"
 )
 
-// Resolve the base language on every operation, including import and destroy. Never
-// adopt or deprovision the base language, even if the database was replaced.
-func (c *client) languageTarget(ctx context.Context, id string, code int64) (host, location string, err error) {
+var errLanguageTargetGone = errors.New("no longer an additional Dataverse language")
+
+// The service reports either "None" or an empty databaseType. The latter
+// is indistinguishable from an omitted field on a partial response, so also
+// require the management state of a ready, unlinked environment.
+func databaseAbsent(props *environment.EnviromentPropertiesDto) bool {
+	if props.LinkedEnvironmentMetadata != nil || props.ProvisioningState != "Succeeded" {
+		return false
+	}
+	return props.DatabaseType == "None" || (props.DatabaseType == "" &&
+		props.States != nil && props.States.Management != nil && props.States.Management.Id == "Ready")
+}
+
+// Resolve the base language on every operation, including import and destroy.
+// Missing or partial metadata during database provisioning is not proof of drift.
+func (c *client) languageTarget(ctx context.Context, id string, code int64) (string, *environment.EnvironmentDto, error) {
 	environments := environment.NewEnvironmentClient(c.Api)
 	env, err := environments.GetEnvironment(ctx, id)
 	if err != nil {
-		return "", "", err
+		return "", nil, err
 	}
-	metadata := env.Properties.LinkedEnvironmentMetadata
+	props := env.Properties
+	metadata := props.LinkedEnvironmentMetadata
+	if databaseAbsent(props) {
+		return "", nil, fmt.Errorf("environment %s requires Dataverse: %w", id, errLanguageTargetGone)
+	}
 	if metadata == nil || metadata.InstanceURL == "" {
-		return "", "", fmt.Errorf("environment %s requires Dataverse", id)
+		return "", nil, fmt.Errorf("environment %s requires Dataverse with complete metadata", id)
 	}
 	if metadata.BaseLanguage <= 0 {
-		return "", "", errors.New("could not determine the Dataverse base language")
-	}
-	if int64(metadata.BaseLanguage) == code {
-		return "", "", fmt.Errorf("cannot manage base language %d as an additional language", code)
+		return "", nil, errors.New("could not determine the Dataverse base language")
 	}
 	instance, err := url.Parse(metadata.InstanceURL)
 	if err != nil || instance.Scheme != constants.HTTPS || instance.Host == "" {
-		return "", "", errors.New("invalid Dataverse instance URL")
+		return "", nil, errors.New("invalid Dataverse instance URL")
 	}
-	location = env.Location
+	if int64(metadata.BaseLanguage) == code {
+		if props.ProvisioningState != "" && props.ProvisioningState != "Succeeded" {
+			return "", nil, fmt.Errorf("cannot confirm base language while environment is %s", props.ProvisioningState)
+		}
+		return "", nil, fmt.Errorf("cannot manage base language %d: %w", code, errLanguageTargetGone)
+	}
+	return strings.ToLower(instance.Host), env, nil
+}
+
+// The single-environment response can omit macroRegion. In macro-region
+// mode the location is a datacenter, not a valid language catalog key.
+// Geographies overlap, so only use a value reported for this environment.
+func (c *client) languageLocation(ctx context.Context, id string, env *environment.EnvironmentDto) (string, error) {
 	if env.MacroRegion != "" {
-		location = env.MacroRegion
+		return env.MacroRegion, nil
 	}
-	return strings.ToLower(instance.Host), location, nil
+	environments := environment.NewEnvironmentClient(c.Api)
+	locations, err := environments.GetLocations(ctx)
+	if err != nil {
+		return "", fmt.Errorf("checking tenant provisioning mode: %w", err)
+	}
+	if locations.TenantProvisioningMode != "macroRegion" {
+		if env.Location == "" {
+			return "", errors.New("missing environment location")
+		}
+		return env.Location, nil
+	}
+	all, err := environments.GetEnvironments(ctx)
+	if err != nil {
+		return "", fmt.Errorf("resolving environment macro region: %w", err)
+	}
+	for _, candidate := range all {
+		if strings.EqualFold(candidate.Name, id) && candidate.MacroRegion != "" {
+			return candidate.MacroRegion, nil
+		}
+	}
+	return "", fmt.Errorf("cannot determine macro region for environment %s from datacenter %q", id, env.Location)
 }
 
 func (c *client) installed(ctx context.Context, host string, code int64) (bool, error) {
@@ -72,7 +118,12 @@ func (c *client) provisionedLanguages(ctx context.Context, host string) ([]int64
 
 func (c *client) ensureLanguage(ctx context.Context, plan ResourceModel) error {
 	code := plan.LanguageCode.ValueInt64()
-	host, location, err := c.languageTarget(ctx, plan.EnvironmentID.ValueString(), code)
+	id := plan.EnvironmentID.ValueString()
+	host, env, err := c.languageTarget(ctx, id, code)
+	if err != nil {
+		return err
+	}
+	location, err := c.languageLocation(ctx, id, env)
 	if err != nil {
 		return err
 	}
@@ -242,12 +293,8 @@ func (c *client) confirmLanguage(ctx context.Context, host string, code int64) e
 }
 
 func (c *client) removeLanguage(ctx context.Context, host string, code int64, cleanup bool) error {
-	installed, err := c.installed(ctx, host, code)
-	if err != nil || !installed {
-		return err
-	}
 	endpoint := helpers.BuildApiUrl(host, constants.DATAVERSE_API_PATH+"DeprovisionLanguage", nil)
 	body := deprovisionLanguageDto{Language: code, CleanupLanguageRows: cleanup}
-	_, err = c.Api.ExecuteWithoutRetry(ctx, nil, http.MethodPost, endpoint, nil, body, []int{http.StatusNoContent}, nil)
+	_, err := c.Api.ExecuteWithoutRetry(ctx, nil, http.MethodPost, endpoint, nil, body, []int{http.StatusNoContent}, nil)
 	return err
 }

@@ -55,7 +55,8 @@ func (r *Resource) Schema(ctx context.Context, req resource.SchemaRequest, resp 
 	defer exit()
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Manages one additional [Dataverse language](https://learn.microsoft.com/power-platform/admin/enable-languages). If the language is already installed, Terraform adopts it without reinstalling it. Destroying the resource removes the language, including an adopted language. Create and delete each default to a 150-minute timeout. A timed-out installation may continue in Dataverse; check its status before applying again.\n\n" +
-			"The provider coordinates installations per environment within one provider process. After a restart, it checks Dataverse for pending and recently completed jobs and allows up to one minute for the language list to catch up. A job name does not identify its language. There is no lock across processes: avoid concurrent applies against the same environment and verify uncertain submissions in Dataverse before retrying.",
+			"The provider coordinates installations per environment within one provider process. After a restart, it checks Dataverse for pending and recently completed jobs and allows up to one minute for the language list to catch up. A job name does not identify its language. There is no lock across processes: avoid concurrent applies against the same environment and verify uncertain submissions in Dataverse before retrying.\n\n" +
+			"After an ambiguous removal, Terraform records the uncertainty in private state. If the language is still listed, destroy stops rather than submitting a second removal. Check Dataverse before retrying. If you confirm that the request failed and no work is pending, remove the state binding and re-import the installed language before attempting removal again. Refresh and destroy release a binding if the database is gone or the language has become the base language.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:            true,
@@ -70,7 +71,7 @@ func (r *Resource) Schema(ctx context.Context, req resource.SchemaRequest, resp 
 			},
 			"language_code": schema.Int64Attribute{
 				Required:            true,
-				MarkdownDescription: "Locale ID (LCID) from `powerplatform_languages` for the environment's location. The base language cannot be managed. Changing this replaces the resource.",
+				MarkdownDescription: "Locale ID (LCID) from `powerplatform_languages` for the environment's location or macro region. If the environment omits its macro region, the provider looks it up by environment ID rather than guessing from the datacenter. The base language cannot be managed. Changing this replaces the resource.",
 				Validators:          []validator.Int64{int64validator.Between(1, math.MaxInt32)},
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.RequiresReplace()},
 			},
@@ -132,7 +133,7 @@ func (r *Resource) Read(ctx context.Context, req resource.ReadRequest, resp *res
 	}
 	code := state.LanguageCode.ValueInt64()
 	host, _, err := r.client.languageTarget(ctx, state.EnvironmentID.ValueString(), code)
-	if errors.Is(err, customerrors.ErrObjectNotFound) {
+	if languageBindingGone(err) {
 		resp.State.RemoveResource(ctx)
 		return
 	}
@@ -164,6 +165,12 @@ func (r *Resource) Update(ctx context.Context, req resource.UpdateRequest, resp 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
+func languageBindingGone(err error) bool {
+	return errors.Is(err, customerrors.ErrObjectNotFound) || errors.Is(err, errLanguageTargetGone)
+}
+
+const uncertainDeleteKey = "uncertain_deprovision"
+
 func (r *Resource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	ctx, exit := helpers.EnterRequestContext(ctx, r.TypeInfo, req)
 	defer exit()
@@ -174,14 +181,37 @@ func (r *Resource) Delete(ctx context.Context, req resource.DeleteRequest, resp 
 	}
 	code := state.LanguageCode.ValueInt64()
 	host, _, err := r.client.languageTarget(ctx, state.EnvironmentID.ValueString(), code)
-	if errors.Is(err, customerrors.ErrObjectNotFound) {
+	if languageBindingGone(err) {
 		return
 	}
 	if err != nil {
 		resp.Diagnostics.AddError("Cannot resolve Dataverse environment", err.Error())
 		return
 	}
+	installed, err := r.client.installed(ctx, host, code)
+	if err != nil {
+		resp.Diagnostics.AddError("Cannot read Dataverse language", err.Error())
+		return
+	}
+	if !installed {
+		return
+	}
+	// A timed-out request can still be running. Only absence proves that
+	// it is safe to finish the destroy; presence does not authorize replay.
+	uncertain, diags := req.Private.GetKey(ctx, uncertainDeleteKey)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if len(uncertain) != 0 {
+		resp.Diagnostics.AddError("Unconfirmed Dataverse language removal", "The language is still listed; verify the previous deprovisioning request in Dataverse before retrying.")
+		return
+	}
 	if err := r.client.removeLanguage(ctx, host, code, state.CleanupLanguageRows.ValueBool()); err != nil {
+		if ambiguousSubmission(err) {
+			resp.Diagnostics.Append(resp.Private.SetKey(ctx, uncertainDeleteKey, []byte("true"))...)
+			err = fmt.Errorf("outcome unknown; verify deprovisioning in Dataverse before retrying: %w", err)
+		}
 		resp.Diagnostics.AddError("Cannot deprovision Dataverse language", err.Error())
 	}
 }
@@ -193,6 +223,10 @@ func (r *Resource) ImportState(ctx context.Context, req resource.ImportStateRequ
 	code, err := strconv.ParseInt(rawCode, 10, 32)
 	if !environmentIDPattern.MatchString(id) || err != nil || code <= 0 || strconv.FormatInt(code, 10) != rawCode {
 		resp.Diagnostics.AddError("Invalid import ID", "Expected <environment_id>/<language_code> with a positive numeric LCID.")
+		return
+	}
+	if _, _, err := r.client.languageTarget(ctx, id, code); err != nil {
+		resp.Diagnostics.AddError("Cannot import Dataverse language", err.Error())
 		return
 	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)

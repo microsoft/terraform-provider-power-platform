@@ -77,6 +77,7 @@ func mockLanguageServer(t *testing.T) *languageServer {
 	metadata := httpmock.NewStringResponder(200, `{"location":"unitedstates","properties":{"linkedEnvironmentMetadata":{"instanceUrl":"`+instance+`","baseLanguage":1033}}}`)
 	httpmock.RegisterResponder("GET", environmentURL, metadata)
 	httpmock.RegisterResponder("GET", strings.Replace(environmentURL, environmentID, operationID, 1), metadata)
+	httpmock.RegisterResponder("GET", "https://api.bap.microsoft.com/providers/Microsoft.BusinessAppPlatform/locations", httpmock.NewStringResponder(200, `{"tenantProvisioningMode":"region"}`))
 	httpmock.RegisterResponder("GET", "https://api.bap.microsoft.com/providers/Microsoft.BusinessAppPlatform/locations/unitedstates/environmentLanguages?api-version=2023-06-01", httpmock.NewStringResponder(200, `{"value":[{"properties":{"localeId":1031}},{"properties":{"localeId":1036}}]}`))
 	httpmock.RegisterResponder("GET", s.dataverseURL+"RetrieveProvisionedLanguages%28%29", func(*http.Request) (*http.Response, error) {
 		codes := []int{1033}
@@ -128,6 +129,45 @@ func TestUnitEnvironmentLanguageResource_Lifecycle(t *testing.T) {
 	require.Equal(t, 1, s.creates)
 	require.Equal(t, 1, s.polls)
 	require.Equal(t, 1, s.deletes)
+}
+
+func TestUnitEnvironmentLanguageResource_UncertainDelete(t *testing.T) {
+	s := mockLanguageServer(t)
+	httpmock.RegisterResponder("POST", s.dataverseURL+"DeprovisionLanguage", func(*http.Request) (*http.Response, error) {
+		s.deletes++
+		return httpmock.NewStringResponse(499, "{}"), nil
+	})
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: mocks.TestUnitTestProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: languageConfig("")},
+			{Config: languageConfig(""), Destroy: true, ExpectError: regexp.MustCompile("Cannot deprovision")},
+			{Config: languageConfig(""), Destroy: true, ExpectError: regexp.MustCompile("Unconfirmed Dataverse")},
+			{PreConfig: func() { s.installed = false }, Config: languageConfig(""), Destroy: true},
+		},
+	})
+	require.Equal(t, 1, s.deletes)
+}
+
+func TestUnitEnvironmentLanguageResource_DeleteRejected(t *testing.T) {
+	s := mockLanguageServer(t)
+	httpmock.RegisterResponder("POST", s.dataverseURL+"DeprovisionLanguage", func(*http.Request) (*http.Response, error) {
+		s.deletes++
+		if s.deletes == 1 {
+			return httpmock.NewStringResponse(403, "{}"), nil
+		}
+		s.installed = false
+		return httpmock.NewStringResponse(204, ""), nil
+	})
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: mocks.TestUnitTestProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: languageConfig("")},
+			{Config: languageConfig(""), Destroy: true, ExpectError: regexp.MustCompile("403")},
+			{Config: languageConfig(""), Destroy: true},
+		},
+	})
+	require.Equal(t, 2, s.deletes)
 }
 
 func TestUnitEnvironmentLanguageResource_Adopt(t *testing.T) {

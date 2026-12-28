@@ -54,6 +54,7 @@ func TestUnitEnvironmentLanguageResource_EventualConsistency(t *testing.T) {
 		cfg := &config.ProviderConfig{TestMode: true, Urls: config.ProviderConfigUrls{BapiUrl: "api.bap.microsoft.com"}}
 		client := newLanguagesClient(api.NewApiClientBase(cfg, api.NewAuthBase(cfg)))
 		httpmock.RegisterResponder("GET", "https://api.bap.microsoft.com/providers/Microsoft.BusinessAppPlatform/scopes/admin/environments/"+id, httpmock.NewStringResponder(200, `{"location":"unitedstates","properties":{"linkedEnvironmentMetadata":{"baseLanguage":1033,"instanceUrl":"https://example.crm.dynamics.com"}}}`))
+		httpmock.RegisterResponder("GET", "https://api.bap.microsoft.com/providers/Microsoft.BusinessAppPlatform/locations", httpmock.NewStringResponder(200, `{"tenantProvisioningMode":"region"}`))
 		httpmock.RegisterResponder("GET", "https://api.bap.microsoft.com/providers/Microsoft.BusinessAppPlatform/locations/unitedstates/environmentLanguages", httpmock.NewStringResponder(200, `{"value":[{"properties":{"localeId":1031}}]}`))
 		reads := 0
 		httpmock.RegisterResponder("GET", base+"RetrieveProvisionedLanguages%28%29", func(*http.Request) (*http.Response, error) {
