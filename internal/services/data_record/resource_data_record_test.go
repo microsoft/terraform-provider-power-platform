@@ -5,6 +5,7 @@ package data_record_test
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/statecheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
@@ -139,9 +141,12 @@ func TestAccDataRecordResource_Validate_Create(t *testing.T) {
 	})
 }
 
-func TestUnitDataRecordResource_Validate_Create(t *testing.T) {
+const accountReadURL = `https://00000000-0000-0000-0000-000000000001.crm4.dynamics.com/api/data/v9.2/accounts%2800000000-0000-0000-0000-000000000020%29`
+
+func registerContactAndAccountCreateMocks(t *testing.T) {
+	t.Helper()
 	httpmock.Activate()
-	defer httpmock.DeactivateAndReset()
+	t.Cleanup(httpmock.DeactivateAndReset)
 
 	httpmock.RegisterResponder("GET", `https://api.bap.microsoft.com/providers/Microsoft.BusinessAppPlatform/scopes/admin/environments/00000000-0000-0000-0000-000000000001?api-version=2023-06-01`,
 		func(req *http.Request) (*http.Response, error) {
@@ -183,7 +188,7 @@ func TestUnitDataRecordResource_Validate_Create(t *testing.T) {
 			return httpmock.NewStringResponse(http.StatusOK, httpmock.File("tests/resource/Validate_Create/get_contact_00000000-0000-0000-0000-000000000010.json").String()), nil
 		})
 
-	httpmock.RegisterResponder("GET", `https://00000000-0000-0000-0000-000000000001.crm4.dynamics.com/api/data/v9.2/accounts%2800000000-0000-0000-0000-000000000020%29`,
+	httpmock.RegisterResponder("GET", accountReadURL,
 		func(req *http.Request) (*http.Response, error) {
 			return httpmock.NewStringResponse(http.StatusOK, httpmock.File("tests/resource/Validate_Create/get_account_00000000-0000-0000-0000-000000000020.json").String()), nil
 		})
@@ -206,6 +211,176 @@ func TestUnitDataRecordResource_Validate_Create(t *testing.T) {
 		func(req *http.Request) (*http.Response, error) {
 			return httpmock.NewStringResponse(http.StatusNoContent, ""), nil
 		})
+}
+
+func TestUnitDataRecordResource_NestedLookupColumns(t *testing.T) {
+	const lookup = `{
+		table_logical_name = "contact"
+		data_record_id = "00000000-0000-0000-0000-000000000010"
+	}`
+	const address = "powerplatform_data_record.account"
+	for _, tc := range []struct{ name, columns string }{
+		{"map in map", "tomap({ primarycontactid = tomap(" + lookup + ") })"},
+		{"map in object", "{ primarycontactid = tomap(" + lookup + ") }"},
+		{"object in map", "tomap({ primarycontactid = " + lookup + " })"},
+		{"object in object", "{ primarycontactid = " + lookup + " }"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			registerContactAndAccountCreateMocks(t)
+			resource.Test(t, resource.TestCase{
+				IsUnitTest:               true,
+				ProtoV6ProviderFactories: mocks.TestUnitTestProtoV6ProviderFactories,
+				Steps: []resource.TestStep{
+					{
+						Config: fmt.Sprintf(`
+							resource "powerplatform_data_record" "account" {
+								environment_id = "00000000-0000-0000-0000-000000000001"
+								table_logical_name = "account"
+								columns = %s
+							}
+						`, tc.columns),
+						Check: resource.TestCheckResourceAttr(address, "columns.primarycontactid.table_logical_name", "contact"),
+					},
+					{
+						// A different lookup target must still be read from Dataverse.
+						PreConfig: func() {
+							httpmock.RegisterResponder("GET", accountReadURL, httpmock.NewStringResponder(http.StatusOK,
+								`{"_primarycontactid_value":"00000000-0000-0000-0000-000000000011"}`))
+						},
+						RefreshState:       true,
+						ExpectNonEmptyPlan: true,
+						Check:              resource.TestCheckResourceAttr(address, "columns.primarycontactid.data_record_id", "00000000-0000-0000-0000-000000000011"),
+						RefreshPlanChecks: resource.RefreshPlanChecks{
+							PostRefresh: []plancheck.PlanCheck{plancheck.ExpectResourceAction(address, plancheck.ResourceActionUpdate)},
+						},
+					},
+				},
+			})
+		})
+	}
+}
+
+func relationshipColumnsConfig(columns string) string {
+	return fmt.Sprintf(`
+		resource "powerplatform_data_record" "account" {
+			environment_id     = "00000000-0000-0000-0000-000000000001"
+			table_logical_name = "account"
+			columns            = %s
+		}
+	`, columns)
+}
+
+func serveRelatedContacts(ids ...string) func() {
+	return func() {
+		rows := make([]map[string]string, 0, len(ids))
+		for _, id := range ids {
+			rows = append(rows, map[string]string{"contactid": id})
+		}
+		httpmock.RegisterResponder("GET", accountReadURL+"/contact_customer_accounts?$select=createdon",
+			httpmock.NewJsonResponderOrPanic(http.StatusOK, map[string]any{"value": rows}))
+	}
+}
+
+func relationshipDriftStep(ids ...string) resource.TestStep {
+	const address = "powerplatform_data_record.account"
+	return resource.TestStep{
+		PreConfig:          serveRelatedContacts(ids...),
+		RefreshState:       true,
+		ExpectNonEmptyPlan: true,
+		Check:              resource.TestCheckResourceAttr(address, "columns.contact_customer_accounts.#", fmt.Sprint(len(ids))),
+		RefreshPlanChecks: resource.RefreshPlanChecks{
+			PostRefresh: []plancheck.PlanCheck{plancheck.ExpectResourceAction(address, plancheck.ResourceActionUpdate)},
+		},
+	}
+}
+
+func TestUnitDataRecordResource_RelationshipColumns(t *testing.T) {
+	const lookup = `{ table_logical_name = "contact", data_record_id = "00000000-0000-0000-0000-000000000010" }`
+	for _, tc := range []struct{ name, columns string }{
+		{"map in set in map", "tomap({ contact_customer_accounts = toset([tomap(" + lookup + ")]) })"},
+		{"map in set in object", "{ contact_customer_accounts = toset([tomap(" + lookup + ")]) }"},
+		{"object in set in map", "tomap({ contact_customer_accounts = toset([" + lookup + "]) })"},
+		{"object in set in object", "{ contact_customer_accounts = toset([" + lookup + "]) }"},
+		// The validator recommends sets, but still accepts lists and tuples.
+		{"map in list in map", "tomap({ contact_customer_accounts = tolist([tomap(" + lookup + ")]) })"},
+		{"map in tuple in map", "tomap({ contact_customer_accounts = [tomap(" + lookup + ")] })"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			registerContactAndAccountCreateMocks(t)
+			resource.Test(t, resource.TestCase{
+				IsUnitTest:               true,
+				ProtoV6ProviderFactories: mocks.TestUnitTestProtoV6ProviderFactories,
+				Steps: []resource.TestStep{
+					{
+						Config: relationshipColumnsConfig(tc.columns),
+						Check:  resource.TestCheckResourceAttr("powerplatform_data_record.account", "columns.contact_customer_accounts.#", "1"),
+					},
+					relationshipDriftStep(),
+				},
+			})
+		})
+	}
+}
+
+func TestUnitDataRecordResource_RelationshipColumns_Empty(t *testing.T) {
+	for _, members := range []string{"toset([])", "var.members"} {
+		t.Run(members, func(t *testing.T) {
+			httpmock.Activate()
+			t.Cleanup(httpmock.DeactivateAndReset)
+			registerRemoveRelationshipItemMocks()
+			resource.Test(t, resource.TestCase{
+				IsUnitTest:               true,
+				ProtoV6ProviderFactories: mocks.TestUnitTestProtoV6ProviderFactories,
+				Steps: []resource.TestStep{
+					{
+						Config: `
+						variable "members" {
+							type    = set(map(string))
+							default = []
+						}
+					` + relationshipColumnsConfig("tomap({ contact_customer_accounts = "+members+" })"),
+						Check: resource.TestCheckResourceAttr("powerplatform_data_record.account", "columns.contact_customer_accounts.#", "0"),
+					},
+					relationshipDriftStep(removeRelationshipItemContact1),
+				},
+			})
+		})
+	}
+}
+
+func TestUnitDataRecordResource_RelationshipColumns_Drift(t *testing.T) {
+	registerContactAndAccountCreateMocks(t)
+	const first = "00000000-0000-0000-0000-000000000010"
+	const second = "00000000-0000-0000-0000-000000000011"
+	const third = "00000000-0000-0000-0000-000000000012"
+	resource.Test(t, resource.TestCase{
+		IsUnitTest:               true,
+		ProtoV6ProviderFactories: mocks.TestUnitTestProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				PreConfig: serveRelatedContacts(first, second),
+				Config: relationshipColumnsConfig(fmt.Sprintf(`tomap({
+					contact_customer_accounts = toset([
+						tomap({ table_logical_name = "contact", data_record_id = "%s" }),
+						tomap({ table_logical_name = "contact", data_record_id = "%s" })
+					])
+				})`, first, second)),
+			},
+			{
+				PreConfig:    serveRelatedContacts(second, first),
+				RefreshState: true,
+				RefreshPlanChecks: resource.RefreshPlanChecks{
+					PostRefresh: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+			},
+			relationshipDriftStep(),
+			relationshipDriftStep(first, second, third),
+		},
+	})
+}
+
+func TestUnitDataRecordResource_Validate_Create(t *testing.T) {
+	registerContactAndAccountCreateMocks(t)
 
 	resource.Test(t, resource.TestCase{
 		IsUnitTest:               true,
@@ -398,9 +573,10 @@ func TestAccDataRecordResource_Validate_Update(t *testing.T) {
 	})
 }
 
-func TestUnitDataRecordResource_Validate_Update(t *testing.T) {
+func registerContactUpdateMocks(t *testing.T) {
+	t.Helper()
 	httpmock.Activate()
-	defer httpmock.DeactivateAndReset()
+	t.Cleanup(httpmock.DeactivateAndReset)
 
 	httpmock.RegisterResponder("GET", `https://api.bap.microsoft.com/providers/Microsoft.BusinessAppPlatform/scopes/admin/environments/00000000-0000-0000-0000-000000000001?api-version=2023-06-01`,
 		func(req *http.Request) (*http.Response, error) {
@@ -437,6 +613,114 @@ func TestUnitDataRecordResource_Validate_Update(t *testing.T) {
 		func(req *http.Request) (*http.Response, error) {
 			return httpmock.NewStringResponse(http.StatusNoContent, ""), nil
 		})
+}
+
+func typedMapContactStep(environment, environmentID, columns, firstName string, action plancheck.ResourceActionType) resource.TestStep {
+	const address = "powerplatform_data_record.contact"
+	return resource.TestStep{
+		Config: environment + fmt.Sprintf(`
+			variable "columns" {
+				type    = map(string)
+				default = { firstname = "%[1]s" }
+			}
+
+			resource "powerplatform_data_record" "contact" {
+				environment_id     = %[2]s
+				table_logical_name = "contact"
+				columns            = %[3]s
+			}
+		`, firstName, environmentID, columns),
+		ConfigPlanChecks: resource.ConfigPlanChecks{
+			PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(address, action)},
+		},
+		Check: resource.TestCheckResourceAttr(address, "columns.firstname", firstName),
+	}
+}
+
+func TestUnitDataRecordResource_TypedMapColumns(t *testing.T) {
+	const environmentID = `"00000000-0000-0000-0000-000000000001"`
+	for _, tc := range []struct{ name, initial, updated string }{
+		{"variable", "var.columns", "var.columns"},
+		{"tomap", `tomap({ firstname = "John" })`, `tomap({ firstname = "John1" })`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			registerContactUpdateMocks(t)
+			// Each step also requires an empty plan after refresh.
+			resource.Test(t, resource.TestCase{
+				IsUnitTest:               true,
+				ProtoV6ProviderFactories: mocks.TestUnitTestProtoV6ProviderFactories,
+				Steps: []resource.TestStep{
+					typedMapContactStep("", environmentID, tc.initial, "John", plancheck.ResourceActionCreate),
+					typedMapContactStep("", environmentID, tc.updated, "John1", plancheck.ResourceActionUpdate),
+				},
+			})
+		})
+	}
+}
+
+func TestUnitDataRecordResource_TypedMapColumns_Number(t *testing.T) {
+	registerContactUpdateMocks(t)
+	resource.Test(t, resource.TestCase{
+		IsUnitTest:               true,
+		ProtoV6ProviderFactories: mocks.TestUnitTestProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: `
+				resource "powerplatform_data_record" "contact" {
+					environment_id     = "00000000-0000-0000-0000-000000000001"
+					table_logical_name = "contact"
+					columns            = tomap({ annualincome = 1234.56 })
+				}
+			`,
+			Check: resource.TestCheckResourceAttr("powerplatform_data_record.contact", "columns.annualincome", "1234.56"),
+		}},
+	})
+}
+
+func TestUnitDataRecordResource_InvalidColumns(t *testing.T) {
+	resource.Test(t, resource.TestCase{
+		IsUnitTest:               true,
+		ProtoV6ProviderFactories: mocks.TestUnitTestProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: `
+				resource "powerplatform_data_record" "contact" {
+					environment_id     = "00000000-0000-0000-0000-000000000001"
+					table_logical_name = "contact"
+					columns            = "invalid"
+				}
+			`,
+			ExpectError: regexp.MustCompile("Failed to convert dynamic columns to map"),
+		}},
+	})
+}
+
+func TestAccDataRecordResource_TypedMapColumns(t *testing.T) {
+	name := mocks.TestName() + "-" + rand.Text()[:6]
+	environment := fmt.Sprintf(`
+		resource "powerplatform_environment" "test_env" {
+			display_name     = "%s"
+			location         = "europe"
+			environment_type = "Sandbox"
+			dataverse = {
+				language_code     = 1033
+				currency_code     = "USD"
+				security_group_id = "00000000-0000-0000-0000-000000000000"
+			}
+		}
+	`, name)
+	const environmentID = "powerplatform_environment.test_env.id"
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: mocks.TestAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: environment},
+			typedMapContactStep(environment, environmentID, "var.columns", name, plancheck.ResourceActionCreate),
+			typedMapContactStep(environment, environmentID, `tomap({ firstname = var.columns.firstname })`, name+"1", plancheck.ResourceActionUpdate),
+			{Config: environment},
+		},
+	})
+}
+
+func TestUnitDataRecordResource_Validate_Update(t *testing.T) {
+	registerContactUpdateMocks(t)
 
 	resource.Test(t, resource.TestCase{
 		IsUnitTest:               true,

@@ -15,6 +15,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -203,9 +204,8 @@ func (r *DataRecordResource) Read(ctx context.Context, req resource.ReadRequest,
 		return
 	}
 
-	stateColumns := state.Columns.String()
 	stateRecordId := state.Id.ValueString()
-	columns, err := r.convertColumnsToState(ctx, &r.DataRecordClient, state.EnvironmentId.ValueString(), state.TableLogicalName.ValueString(), &stateRecordId, &stateColumns, newColumns)
+	columns, err := r.convertColumnsToState(ctx, &r.DataRecordClient, state.EnvironmentId.ValueString(), state.TableLogicalName.ValueString(), &stateRecordId, state.Columns, newColumns)
 	if err != nil {
 		resp.Diagnostics.AddError(fmt.Sprintf("Error converting columns to state: %s", err.Error()), err.Error())
 		return
@@ -402,82 +402,105 @@ func caseString(ctx context.Context, columnValue any, attrValue map[string]attr.
 	attrType[key] = types.StringType
 }
 
-func caseMapStringOfAny(ctx context.Context, columnValue any, attrValue map[string]attr.Value, attrType map[string]attr.Type, key, entityLogicalName string, objectType map[string]attr.Type) {
-	value, ok := columnValue.(string)
-	if !ok {
-		tflog.Debug(ctx, "caseMapStringOfAny: failed to cast value to string", map[string]any{"key": key, "value_type": fmt.Sprintf("%T", columnValue)})
-		return
+// Each relationship can hold maps or objects, independently of the outer columns.
+func priorColumnType(ctx context.Context, columns types.Dynamic, key string) attr.Type {
+	switch prior := columns.UnderlyingValue().(type) {
+	case types.Map:
+		return prior.ElementType(ctx)
+	case types.Object:
+		return prior.AttributeTypes(ctx)[key]
+	default:
+		return nil
 	}
-	dataRecordId := value
-	nestedObjectType := types.ObjectType{
-		AttrTypes: objectType,
-	}
-	nestedObjectValue, _ := types.ObjectValue(
-		objectType,
-		map[string]attr.Value{
-			"table_logical_name": types.StringValue(entityLogicalName),
-			"data_record_id":     types.StringValue(dataRecordId),
-		},
-	)
-	attrType[key] = nestedObjectType
-	attrValue[key] = nestedObjectValue
 }
 
-func caseArrayOfAny(ctx context.Context, attrValue map[string]attr.Value, attrType map[string]attr.Type,
-	apiClient *client, objectType map[string]attr.Type, key, environmentId, tableLogicalName, recordid string) error {
-	var listValues []attr.Value
-	tupleElementType := types.ObjectType{
-		AttrTypes: objectType,
+// Use the prior type for the shape only; both values come from Dataverse.
+func refreshedLookup(lookupType attr.Type, entityLogicalName, dataRecordID string) (attr.Value, diag.Diagnostics) {
+	values := map[string]attr.Value{
+		"table_logical_name": types.StringValue(entityLogicalName),
+		"data_record_id":     types.StringValue(dataRecordID),
 	}
+	if _, ok := lookupType.(types.MapType); ok {
+		return types.MapValue(types.StringType, values)
+	}
+	return types.ObjectValue(lookupObjectType.AttrTypes, values)
+}
 
-	relationMap, err := apiClient.GetRelationData(ctx, environmentId, tableLogicalName, recordid, key)
+var lookupObjectType = types.ObjectType{AttrTypes: map[string]attr.Type{
+	"table_logical_name": types.StringType,
+	"data_record_id":     types.StringType,
+}}
+
+func readRelationship(ctx context.Context, apiClient *client, prior attr.Type, key, environmentId, tableLogicalName, recordid string) (attr.Value, error) {
+	rows, err := apiClient.GetRelationData(ctx, environmentId, tableLogicalName, recordid, key)
 	if err != nil {
-		return errors.New("error getting relation data: " + err.Error())
+		return nil, fmt.Errorf("error getting relation data: %w", err)
 	}
 
-	for _, rawItem := range relationMap {
+	// An empty set has no first member to infer the element type from.
+	var elementType attr.Type = lookupObjectType
+	if collection, ok := prior.(attr.TypeWithElementType); ok {
+		elementType = collection.ElementType()
+	}
+
+	items := make([]attr.Value, 0, len(rows))
+	for i, rawItem := range rows {
 		item, ok := rawItem.(map[string]any)
 		if !ok {
-			return errors.New("error asserting rawItem to map[string]any")
+			return nil, errors.New("error asserting rawItem to map[string]any")
 		}
 
 		relationTableLogicalName, err := apiClient.GetEntityRelationDefinitionInfo(ctx, environmentId, tableLogicalName, key)
 		if err != nil {
-			return errors.New("error getting entity relation definition info: " + err.Error())
+			return nil, fmt.Errorf("error getting entity relation definition info: %w", err)
 		}
 		entDefinition, err := getEntityDefinition(ctx, apiClient, environmentId, relationTableLogicalName)
 		if err != nil {
-			return errors.New("error getting entity definition: " + err.Error())
+			return nil, fmt.Errorf("error getting entity definition: %w", err)
 		}
 
 		dataRecordId, ok := item[entDefinition.PrimaryIDAttribute].(string)
 		if !ok {
-			return errors.New("error asserting dataRecordId to string")
+			return nil, errors.New("error asserting dataRecordId to string")
 		}
 
-		v, _ := types.ObjectValue(objectType, map[string]attr.Value{
-			"table_logical_name": types.StringValue(relationTableLogicalName),
-			"data_record_id":     types.StringValue(dataRecordId),
-		})
-		listValues = append(listValues, v)
+		itemType := elementType
+		if tuple, ok := prior.(types.TupleType); ok && i < len(tuple.ElemTypes) {
+			itemType = tuple.ElemTypes[i]
+		}
+		value, diags := refreshedLookup(itemType, relationTableLogicalName, dataRecordId)
+		if diags.HasError() {
+			return nil, fmt.Errorf("failed to create relationship member for %s: %v", key, diags)
+		}
+		if itemType.Equal(types.DynamicType) {
+			value = types.DynamicValue(value)
+		}
+		items = append(items, value)
 	}
 
-	nestedObjectValue, _ := types.SetValue(tupleElementType, listValues)
-	attrValue[key] = nestedObjectValue
-	attrType[key] = types.SetType{
-		ElemType: tupleElementType,
+	var result attr.Value
+	var diags diag.Diagnostics
+	switch prior.(type) {
+	case types.ListType:
+		result, diags = types.ListValue(elementType, items)
+	case types.TupleType:
+		itemTypes := make([]attr.Type, len(items))
+		for i, item := range items {
+			itemTypes[i] = item.Type(ctx)
+		}
+		result, diags = types.TupleValue(itemTypes, items)
+	default:
+		result, diags = types.SetValue(elementType, items)
 	}
-
-	return nil
+	if diags.HasError() {
+		return nil, fmt.Errorf("failed to create relationship collection for %s: %v", key, diags)
+	}
+	return result, nil
 }
 
-func (r *DataRecordResource) convertColumnsToState(ctx context.Context, apiClient *client, environmentId, tableLogicalName string, recordid, recordColumns *string, columns map[string]any) (*basetypes.DynamicValue, error) {
-	var objectType = map[string]attr.Type{
-		"table_logical_name": types.StringType,
-		"data_record_id":     types.StringType,
-	}
-
-	mapColumns, err := convertResourceModelToMap(recordColumns)
+func (r *DataRecordResource) convertColumnsToState(ctx context.Context, apiClient *client, environmentId, tableLogicalName string, recordid *string, recordColumns types.Dynamic, columns map[string]any) (*basetypes.DynamicValue, error) {
+	stateColumns := recordColumns.String()
+	mapColumns, err := convertResourceModelToMap(&stateColumns)
 	if err != nil {
 		return nil, errors.New("error converting columns to map: " + err.Error())
 	}
@@ -500,19 +523,54 @@ func (r *DataRecordResource) convertColumnsToState(ctx context.Context, apiClien
 			if err != nil {
 				return nil, errors.New("error getting entity relation definition info: " + err.Error())
 			}
-			caseMapStringOfAny(ctx, columns[fmt.Sprintf("_%s_value", key)], attributes, attributeTypes, key, entityLogicalName, objectType)
+			dataRecordID, ok := columns[fmt.Sprintf("_%s_value", key)].(string)
+			if !ok {
+				continue
+			}
+			lookup, diags := refreshedLookup(priorColumnType(ctx, recordColumns, key), entityLogicalName, dataRecordID)
+			if diags.HasError() {
+				return nil, fmt.Errorf("failed to create lookup value for %s: %v", key, diags)
+			}
+			attributes[key] = lookup
+			attributeTypes[key] = lookup.Type(ctx)
 		case []any:
-			err := caseArrayOfAny(ctx, attributes, attributeTypes, apiClient, objectType, key, environmentId, tableLogicalName, *recordid)
+			relationship, err := readRelationship(ctx, apiClient, priorColumnType(ctx, recordColumns, key), key, environmentId, tableLogicalName, *recordid)
 			if err != nil {
 				return nil, err
 			}
+			attributes[key] = relationship
+			attributeTypes[key] = relationship.Type(ctx)
 		default:
 		}
 	}
-	columnField, diags := types.ObjectValue(attributeTypes, attributes)
+
+	columnField, diags := refreshedColumns(ctx, recordColumns, attributeTypes, attributes)
 	if diags.HasError() {
-		return nil, fmt.Errorf("failed to create object value: %v", diags)
+		return nil, fmt.Errorf("failed to create columns value: %v", diags)
 	}
 	result := types.DynamicValue(columnField)
 	return &result, nil
+}
+
+func refreshedColumns(ctx context.Context, columns types.Dynamic, attributeTypes map[string]attr.Type, attributes map[string]attr.Value) (attr.Value, diag.Diagnostics) {
+	prior, ok := columns.UnderlyingValue().(types.Map)
+	if !ok {
+		return types.ObjectValue(attributeTypes, attributes)
+	}
+
+	// Map elements must have one exact framework type. Use the refreshed type:
+	// numbers are projected as Float64, and a tuple's length can change on read.
+	var elementType attr.Type
+	for _, current := range attributeTypes {
+		if elementType != nil && !elementType.Equal(current) {
+			// Relationships with different tuple lengths no longer fit in one map.
+			// Report all current values as an object so Terraform can plan the drift.
+			return types.ObjectValue(attributeTypes, attributes)
+		}
+		elementType = current
+	}
+	if elementType == nil {
+		elementType = prior.ElementType(ctx)
+	}
+	return types.MapValue(elementType, attributes)
 }

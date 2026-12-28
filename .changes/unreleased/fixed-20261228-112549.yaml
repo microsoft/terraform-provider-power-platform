@@ -1,0 +1,5 @@
+kind: fixed
+body: Preserve typed map columns on powerplatform_data_record refresh and defer column validation until the map is known.
+time: 2026-12-28T11:25:49.547997073Z
+custom:
+    Issue: "1366"
