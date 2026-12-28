@@ -168,7 +168,10 @@ func TestUnitTestEnvironmentSettingsResource_PrivacyLegacyState(t *testing.T) {
 	upgraded, err := server.UpgradeResourceState(t.Context(), &tfprotov6.UpgradeResourceStateRequest{
 		TypeName: resourceType,
 		Version:  0,
-		RawState: &tfprotov6.RawState{JSON: []byte(`{"privacy_and_security":{"blocked_attachment_extensions":["exe"]}}`)},
+		RawState: &tfprotov6.RawState{JSON: []byte(`{
+			"privacy_and_security":{"blocked_attachment_extensions":["exe"]},
+			"email":{"email_settings":{"max_upload_file_size_in_bytes":5242880}}
+		}`)},
 	})
 	require.NoError(t, err)
 	require.Empty(t, upgraded.Diagnostics)
@@ -180,9 +183,54 @@ func TestUnitTestEnvironmentSettingsResource_PrivacyLegacyState(t *testing.T) {
 	var extensions []tftypes.Value
 	require.NoError(t, privacy["blocked_attachment_extensions"].As(&extensions))
 	require.Equal(t, []tftypes.Value{tftypes.NewValue(tftypes.String, "exe")}, extensions)
-	for _, key := range []string{"blocked_mime_types", "enable_content_security_policy", "enable_content_security_policy_for_canvas", "report_script_errors", "ip_based_storage_access_signature_mode"} {
+	newKeys := []string{"blocked_mime_types", "enable_content_security_policy", "enable_content_security_policy_for_canvas", "report_script_errors", "ip_based_storage_access_signature_mode"}
+	for _, key := range newKeys {
 		require.Contains(t, privacy, key)
 		require.True(t, privacy[key].IsNull(), key)
+	}
+
+	// Simulate -refresh=false: plan directly against upgraded state, without Read.
+	const email = `"email":{"email_settings":{"max_upload_file_size_in_bytes":5300000}}`
+	const extensionsOnly = `,"privacy_and_security":{"blocked_attachment_extensions":["exe"]}`
+	for name, configured := range map[string]string{"omitted": "", "extensions only": extensionsOnly} {
+		t.Run(name, func(t *testing.T) {
+			planned, err := server.PlanResourceChange(t.Context(), &tfprotov6.PlanResourceChangeRequest{
+				TypeName:         resourceType,
+				PriorState:       upgraded.UpgradedState,
+				Config:           &tfprotov6.DynamicValue{JSON: []byte("{" + email + configured + "}")},
+				ProposedNewState: &tfprotov6.DynamicValue{JSON: []byte("{" + email + extensionsOnly + "}")},
+			})
+			require.NoError(t, err)
+			require.Empty(t, planned.Diagnostics)
+			value, err := planned.PlannedState.Unmarshal(schema.ValueType())
+			require.NoError(t, err)
+			var attrs, settings map[string]tftypes.Value
+			require.NoError(t, value.As(&attrs))
+			require.NoError(t, attrs["privacy_and_security"].As(&settings))
+			require.True(t, settings["blocked_attachment_extensions"].Equal(privacy["blocked_attachment_extensions"]))
+			for _, key := range newKeys {
+				require.False(t, settings[key].IsKnown(), key)
+			}
+		})
+	}
+}
+
+func TestUnitTestEnvironmentSettingsResource_InvalidMIME(t *testing.T) {
+	server, err := mocks.TestUnitTestProtoV6ProviderFactories["powerplatform"]()
+	require.NoError(t, err)
+	for _, mime := range []string{"text/xml\u00a0", "\vtext/xml", "text/xml\u0085", "te\u2003xt/xml", "text/\x01xml", "text/xml\x7f"} {
+		t.Run(fmt.Sprintf("%q", mime), func(t *testing.T) {
+			raw, err := json.Marshal(mime)
+			require.NoError(t, err)
+			config := fmt.Sprintf(`{"environment_id":"00000000-0000-0000-0000-000000000001","privacy_and_security":{"blocked_mime_types":[%s]}}`, raw)
+			result, err := server.ValidateResourceConfig(t.Context(), &tfprotov6.ValidateResourceConfigRequest{
+				TypeName: "powerplatform_environment_settings",
+				Config:   &tfprotov6.DynamicValue{JSON: []byte(config)},
+			})
+			require.NoError(t, err)
+			require.NotEmpty(t, result.Diagnostics)
+			require.Contains(t, result.Diagnostics[0].Detail, "Specify one MIME type")
+		})
 	}
 }
 

@@ -14,6 +14,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework-validators/int32validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -41,6 +42,7 @@ import (
 var _ resource.Resource = &EnvironmentSettingsResource{}
 var _ resource.ResourceWithImportState = &EnvironmentSettingsResource{}
 var _ resource.ResourceWithValidateConfig = &EnvironmentSettingsResource{}
+var _ resource.ResourceWithModifyPlan = &EnvironmentSettingsResource{}
 
 func NewEnvironmentSettingsResource() resource.Resource {
 	return &EnvironmentSettingsResource{
@@ -188,7 +190,7 @@ func (r *EnvironmentSettingsResource) Schema(ctx context.Context, req resource.S
 						Optional:            true, Computed: true,
 						PlanModifiers: []planmodifier.Set{setplanmodifier.UseStateForUnknown()},
 						Validators: []validator.Set{
-							setvalidator.ValueStringsAre(stringvalidator.RegexMatches(regexp.MustCompile(`^[^;\s/]+/[^;\s/]+$`), "Specify one MIME type per element, for example text/xml.")),
+							setvalidator.ValueStringsAre(stringvalidator.RegexMatches(regexp.MustCompile(`^[^;/\p{Z}\p{Cc}]+/[^;/\p{Z}\p{Cc}]+$`), "Specify one MIME type per element, for example text/xml.")),
 						},
 					},
 					"enable_content_security_policy": schema.BoolAttribute{
@@ -473,6 +475,41 @@ func (r *EnvironmentSettingsResource) Schema(ctx context.Context, req resource.S
 				},
 			},
 		},
+	}
+}
+
+func (r *EnvironmentSettingsResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() || req.Plan.Raw.Equal(req.State.Raw) {
+		return
+	}
+
+	// With -refresh=false, legacy state lacks the five new fields. A read
+	// always returns a MIME set (possibly empty), even if Dataverse omits it.
+	privacy := path.Root("privacy_and_security")
+	var priorMIME types.Set
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, privacy.AtName("blocked_mime_types"), &priorMIME)...)
+	if resp.Diagnostics.HasError() || !priorMIME.IsNull() {
+		return
+	}
+
+	// UseStateForUnknown may have copied nulls from individual attributes or
+	// the entire parent. Don't promise those nulls will survive the PATCH read.
+	var planned types.Object
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, privacy, &planned)...)
+	if resp.Diagnostics.HasError() || planned.IsNull() || planned.IsUnknown() {
+		return
+	}
+	values := planned.Attributes()
+	for name, unknown := range map[string]attr.Value{
+		"blocked_mime_types":                        types.SetUnknown(types.StringType),
+		"enable_content_security_policy":            types.BoolUnknown(),
+		"enable_content_security_policy_for_canvas": types.BoolUnknown(),
+		"report_script_errors":                      types.StringUnknown(),
+		"ip_based_storage_access_signature_mode":    types.StringUnknown(),
+	} {
+		if values[name].IsNull() {
+			resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, privacy.AtName(name), unknown)...)
+		}
 	}
 }
 
