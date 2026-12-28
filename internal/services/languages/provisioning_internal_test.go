@@ -78,8 +78,9 @@ func TestUnitEnvironmentLanguageResource_ParallelCreates(t *testing.T) {
 		require.EqualValues(t, 1, beforeRelease)
 		require.ErrorIs(t, <-blocked, context.Canceled)
 		// The 202 is known locally but the server still lists no job and no language.
-		require.Error(t, provision(t.Context(), env, 1031, false))
-		require.Error(t, provision(t.Context(), env, 1036, false))
+		httpmock.RegisterResponder("GET", base+"asyncoperations%28"+firstJob+"%29", httpmock.NewStringResponder(404, "{}"))
+		require.ErrorIs(t, provision(t.Context(), env, 1031, false), errLanguageBusy)
+		require.ErrorIs(t, provision(t.Context(), env, 1036, false), errLanguageBusy)
 		require.EqualValues(t, 1, writes.Load())
 	})
 }
@@ -114,6 +115,108 @@ func TestUnitEnvironmentLanguageResource_QueuedCreateResumesNoWaitJob(t *testing
 		require.NoError(t, <-results)
 		require.Equal(t, 1, httpmock.GetCallCountInfo()["POST "+base+"ProvisionLanguageAsync"])
 		require.Equal(t, 30*time.Second, time.Since(start))
+	})
+}
+
+func TestUnitEnvironmentLanguageResource_ClientClosedRequest(t *testing.T) {
+	httpmock.Activate()
+	defer httpmock.DeactivateAndReset()
+	env, base := provisionFixture()
+	httpmock.RegisterResponder("POST", base+"ProvisionLanguageAsync", httpmock.NewStringResponder(499, "{}"))
+	require.Error(t, provision(t.Context(), env, 1031, false))
+	require.ErrorContains(t, provision(t.Context(), env, 1031, true), "unknown")
+	require.Equal(t, 1, httpmock.GetCallCountInfo()["POST "+base+"ProvisionLanguageAsync"])
+}
+
+func TestUnitEnvironmentLanguageResource_ConcurrentAdoption(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		httpmock.Activate()
+		defer httpmock.DeactivateAndReset()
+		env, base := provisionFixture()
+		httpmock.RegisterResponder("GET", base+"RetrieveProvisionedLanguages%28%29", httpmock.NewStringResponder(200, `{"RetrieveProvisionedLanguages":[1033,1036]}`))
+		release := make(chan struct{})
+		httpmock.RegisterResponder("POST", base+"ProvisionLanguageAsync", func(*http.Request) (*http.Response, error) {
+			<-release
+			return httpmock.NewStringResponse(202, `{"AsyncOperationId":"`+firstJob+`"}`), nil
+		})
+		first := make(chan error, 1)
+		go func() { first <- provision(t.Context(), env, 1031, false) }()
+		synctest.Wait()
+		nowait := provision(t.Context(), env, 1036, false)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		wait := provision(ctx, env, 1036, true)
+		close(release)
+		require.NoError(t, <-first)
+		require.NoError(t, nowait)
+		require.NoError(t, wait)
+		require.Equal(t, 1, httpmock.GetCallCountInfo()["POST "+base+"ProvisionLanguageAsync"])
+	})
+}
+
+func TestUnitEnvironmentLanguageResource_NoWaitStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name, status string
+		retry        bool
+	}{
+		{"failed", `{"statecode":3,"statuscode":31}`, true},
+		{"canceled", `{"statecode":3,"statuscode":32}`, true},
+		{"pending", `{"statecode":2,"statuscode":20}`, false},
+		{"settling", `{"statecode":3,"statuscode":30}`, false},
+		{"incomplete", `{"statuscode":31}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			httpmock.Activate()
+			defer httpmock.DeactivateAndReset()
+			env, base := provisionFixture()
+			httpmock.RegisterResponder("POST", base+"ProvisionLanguageAsync", httpmock.NewStringResponder(202, `{"AsyncOperationId":"`+firstJob+`"}`).Then(httpmock.NewStringResponder(202, `{"AsyncOperationId":"`+secondJob+`"}`)))
+			read := base + "asyncoperations%28" + firstJob + "%29"
+			httpmock.RegisterResponder("GET", read, httpmock.NewStringResponder(200, tc.status))
+			require.NoError(t, provision(t.Context(), env, 1031, false))
+			err := provision(t.Context(), env, 1036, false)
+			if tc.retry {
+				require.NoError(t, err)
+				require.Equal(t, 2, httpmock.GetCallCountInfo()["POST "+base+"ProvisionLanguageAsync"])
+			} else {
+				require.Error(t, err)
+				require.Equal(t, 1, httpmock.GetCallCountInfo()["POST "+base+"ProvisionLanguageAsync"])
+			}
+			require.Equal(t, 1, httpmock.GetCallCountInfo()["GET "+read])
+		})
+	}
+}
+
+func TestUnitEnvironmentLanguageResource_StalePendingCollection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		httpmock.Activate()
+		defer httpmock.DeactivateAndReset()
+		env, base := provisionFixture()
+		httpmock.RegisterResponder("POST", base+"ProvisionLanguageAsync", httpmock.NewStringResponder(202, `{"AsyncOperationId":"`+firstJob+`"}`).Then(httpmock.NewStringResponder(202, `{"AsyncOperationId":"`+secondJob+`"}`)))
+		require.NoError(t, provision(t.Context(), env, 1031, false))
+		for _, id := range []string{firstJob, secondJob} {
+			httpmock.RegisterResponder("GET", base+"asyncoperations%28"+id+"%29", httpmock.NewStringResponder(200, `{"statecode":3,"statuscode":30}`))
+		}
+		start := time.Now()
+		httpmock.RegisterResponder("GET", base+"asyncoperations", func(*http.Request) (*http.Response, error) {
+			if time.Since(start) < 30*time.Second {
+				return httpmock.NewStringResponse(200, `{"value":[{"asyncoperationid":"`+firstJob+`"}]}`), nil
+			}
+			return httpmock.NewStringResponse(200, `{"value":[]}`), nil
+		})
+		httpmock.RegisterResponder("GET", base+"RetrieveProvisionedLanguages%28%29", func(*http.Request) (*http.Response, error) {
+			if httpmock.GetCallCountInfo()["POST "+base+"ProvisionLanguageAsync"] == 2 {
+				return httpmock.NewStringResponse(200, `{"RetrieveProvisionedLanguages":[1033,1031,1036]}`), nil
+			}
+			if httpmock.GetCallCountInfo()["GET "+base+"asyncoperations%28"+firstJob+"%29"] > 0 {
+				return httpmock.NewStringResponse(200, `{"RetrieveProvisionedLanguages":[1033,1031]}`), nil
+			}
+			return httpmock.NewStringResponse(200, `{"RetrieveProvisionedLanguages":[1033]}`), nil
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		require.NoError(t, provision(ctx, env, 1036, true))
+		require.Equal(t, 30*time.Second, time.Since(start))
+		require.Equal(t, 2, httpmock.GetCallCountInfo()["POST "+base+"ProvisionLanguageAsync"])
 	})
 }
 

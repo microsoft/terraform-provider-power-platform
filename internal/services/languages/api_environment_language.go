@@ -122,6 +122,7 @@ func ambiguousSubmission(err error) bool {
 		return status.StatusCode < http.StatusBadRequest ||
 			status.StatusCode == http.StatusRequestTimeout ||
 			status.StatusCode == http.StatusTooManyRequests ||
+			status.StatusCode == constants.HTTP_STATUS_CLIENT_CLOSED_REQUEST ||
 			status.StatusCode >= http.StatusInternalServerError
 	}
 	return errors.As(err, &sent)
@@ -166,35 +167,52 @@ func (c *client) findLanguageJob(ctx context.Context, host string, query url.Val
 	return id.String(), nil
 }
 
-func (c *client) waitForLanguage(ctx context.Context, host, operationID string, code int64) error {
+// Check the exact submission, not the collection: a missing job or a stale
+// installed list is not evidence of failure.
+func (c *client) languageJobSucceeded(ctx context.Context, host, operationID string) (bool, error) {
 	endpoint := helpers.BuildApiUrl(host, constants.DATAVERSE_API_PATH+"asyncoperations("+operationID+")", url.Values{"$select": {"statecode,statuscode"}})
+	var operation languageOperationDto
+	_, err := c.Api.Execute(ctx, nil, http.MethodGet, endpoint, nil, nil, []int{http.StatusOK}, &operation)
+	if err != nil {
+		return false, fmt.Errorf("reading operation %s: %w", operationID, err)
+	}
+	if operation.State == nil || operation.Status == nil {
+		return false, fmt.Errorf("operation %s returned incomplete status", operationID)
+	}
+	if *operation.State != constants.DATAVERSE_ASYNC_OPERATION_STATE_COMPLETED {
+		return false, nil
+	}
+	switch *operation.Status {
+	case constants.DATAVERSE_ASYNC_OPERATION_STATUS_SUCCEEDED:
+		return true, nil
+	case constants.DATAVERSE_ASYNC_OPERATION_STATUS_FAILED:
+		return false, fmt.Errorf("operation %s %w", operationID, errLanguageFailed)
+	case constants.DATAVERSE_ASYNC_OPERATION_STATUS_CANCELED:
+		return false, fmt.Errorf("operation %s %w", operationID, errLanguageCanceled)
+	default:
+		return false, fmt.Errorf("operation %s completed with unexpected status %d", operationID, *operation.Status)
+	}
+}
+
+func languageJobNotFound(err error) bool {
+	var status customerrors.UnexpectedHttpStatusCodeError
+	return errors.As(err, &status) && status.StatusCode == http.StatusNotFound
+}
+
+func (c *client) waitForLanguage(ctx context.Context, host, operationID string, code int64) error {
 	// A newly queued job may not be readable immediately. Only tolerate
 	// not-found during initial visibility, never after seeing the operation.
 	visible := false
 	for attempt := 0; ; attempt++ {
-		var operation languageOperationDto
-		resp, err := c.Api.Execute(ctx, nil, http.MethodGet, endpoint, nil, nil, []int{http.StatusOK}, &operation)
+		succeeded, err := c.languageJobSucceeded(ctx, host, operationID)
 		if err != nil {
-			if visible || attempt >= constants.ENVIRONMENT_LANGUAGE_VISIBILITY_MAX_RETRIES || resp == nil || resp.HttpResponse == nil || resp.HttpResponse.StatusCode != http.StatusNotFound {
-				return fmt.Errorf("reading operation %s: %w", operationID, err)
+			if visible || attempt >= constants.ENVIRONMENT_LANGUAGE_VISIBILITY_MAX_RETRIES || !languageJobNotFound(err) {
+				return err
 			}
+		} else if succeeded {
+			return c.confirmLanguage(ctx, host, code)
 		} else {
 			visible = true
-			if operation.State == nil || operation.Status == nil {
-				return fmt.Errorf("operation %s returned incomplete status", operationID)
-			}
-		}
-		if visible && *operation.State == constants.DATAVERSE_ASYNC_OPERATION_STATE_COMPLETED {
-			switch *operation.Status {
-			case constants.DATAVERSE_ASYNC_OPERATION_STATUS_SUCCEEDED:
-				return c.confirmLanguage(ctx, host, code)
-			case constants.DATAVERSE_ASYNC_OPERATION_STATUS_FAILED:
-				return fmt.Errorf("operation %s %w", operationID, errLanguageFailed)
-			case constants.DATAVERSE_ASYNC_OPERATION_STATUS_CANCELED:
-				return fmt.Errorf("operation %s %w", operationID, errLanguageCanceled)
-			default:
-				return fmt.Errorf("operation %s completed with unexpected status %d", operationID, *operation.Status)
-			}
 		}
 		select {
 		case <-ctx.Done():

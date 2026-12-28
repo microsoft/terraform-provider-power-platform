@@ -177,6 +177,9 @@ const (
 // managed environment. Anything else (for example "Basic") is not managed.
 const PROTECTION_LEVEL_STANDARD = "Standard"
 
+// Nonstandard HTTP status: the client disconnected, possibly after submission.
+const HTTP_STATUS_CLIENT_CLOSED_REQUEST = 499
+
 // Dataverse asyncoperation statecode and statuscode values.
 const (
 	DATAVERSE_ASYNC_OPERATION_STATE_COMPLETED  = 3

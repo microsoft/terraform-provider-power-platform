@@ -9,6 +9,9 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"time"
+
+	"github.com/microsoft/terraform-provider-power-platform/internal/constants"
 )
 
 // Terraform creates separate resource instances and can reconfigure the provider
@@ -32,7 +35,8 @@ var (
 	errLanguageCanceled   = errors.New("canceled")
 )
 
-func acquireInstallation(ctx context.Context, host string, plan ResourceModel) (*installation, error) {
+// A nil reservation without an error means we adopted an installed language.
+func (c *client) acquireInstallation(ctx context.Context, host string, plan ResourceModel) (*installation, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -50,6 +54,12 @@ func acquireInstallation(ctx context.Context, host string, plan ResourceModel) (
 			return job, nil
 		}
 		installations.Unlock()
+		// Only contention needs this extra read. Adoption doesn't require
+		// ownership, but every write still rechecks under the reservation.
+		installed, err := c.installed(ctx, host, plan.LanguageCode.ValueInt64())
+		if err != nil || installed {
+			return nil, err
+		}
 		if !plan.WaitForCompletion.ValueBool() {
 			return nil, errLanguageBusy
 		}
@@ -81,32 +91,41 @@ func observeInstalled(host string, code int64) {
 	}
 }
 
+// Reconcile a previous submission even when the caller wants a different LCID.
+func (c *client) checkInstallation(ctx context.Context, host string, job *installation, code int64) (bool, error) {
+	codes, err := c.provisionedLanguages(ctx, host)
+	if err != nil {
+		return false, err
+	}
+	if slices.Contains(codes, job.code) {
+		job.code, job.id = 0, ""
+	}
+	return slices.Contains(codes, code), nil
+}
+
 // Hold the reservation through confirmation. On no-wait, timeout or a lost
 // response, release the caller but keep the submission for the next create.
 func (c *client) provisionWhenIdle(ctx context.Context, host string, plan ResourceModel) error {
-	job, err := acquireInstallation(ctx, host, plan)
-	if err != nil {
+	job, err := c.acquireInstallation(ctx, host, plan)
+	if err != nil || job == nil {
 		return err
 	}
 	defer job.release(host)
 	code := plan.LanguageCode.ValueInt64()
 	var settled string
 	for {
-		codes, err := c.provisionedLanguages(ctx, host)
-		if err != nil {
+		installed, err := c.checkInstallation(ctx, host, job, code)
+		if err != nil || installed {
 			return err
-		}
-		if slices.Contains(codes, job.code) {
-			job.code, job.id = 0, ""
-		}
-		if slices.Contains(codes, code) {
-			return nil
 		}
 
 		// Prefer our own ID even if the job collection hasn't caught up.
 		if job.id != "" {
 			if !plan.WaitForCompletion.ValueBool() {
-				return errLanguageBusy
+				if err := c.checkNoWaitSubmission(ctx, host, job); err != nil {
+					return err
+				}
+				continue
 			}
 			target := job.code
 			settled = job.id
@@ -119,11 +138,11 @@ func (c *client) provisionWhenIdle(ctx context.Context, host string, plan Resour
 			continue
 		}
 
-		id, pending, err := c.blockingLanguageJob(ctx, host, settled)
+		blocking, err := c.blockingLanguageJob(ctx, host, settled)
 		if err != nil {
 			return err
 		}
-		if id == "" {
+		if blocking.id == "" {
 			if job.code != 0 {
 				return fmt.Errorf("outcome of provisioning language %d is unknown; check Dataverse before retrying", job.code)
 			}
@@ -133,46 +152,82 @@ func (c *client) provisionWhenIdle(ctx context.Context, host string, plan Resour
 			return errLanguageBusy
 		}
 
-		// The job name doesn't identify the LCID. Allow the installed list to
-		// settle, then recheck it and the job collection before deciding to POST.
-		target := code
-		if job.code != 0 {
-			target = job.code
+		if blocking.pending && blocking.id == settled {
+			// The individual job completed before the collection caught up.
+			// Poll without repeating the settling window.
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(constants.ENVIRONMENT_LANGUAGE_POLL_INTERVAL):
+				continue
+			}
 		}
-		if pending {
-			err = c.waitForLanguage(ctx, host, id, target)
-		} else {
-			err = c.confirmLanguage(ctx, host, target)
-		}
-		if err != nil && (job.code != 0 || !errors.Is(err, errLanguageNotVisible)) {
+
+		confirmed, err := c.settleLanguageJob(ctx, host, blocking, job, code)
+		if err != nil || confirmed {
 			return err
 		}
-		if err == nil && target == code {
-			job.code = 0
-			return nil
-		}
-		settled = id
+		settled = blocking.id
 	}
+}
+
+type languageJob struct {
+	id      string
+	pending bool
+}
+
+// The job name doesn't identify an LCID. A missing language after settling
+// can mean an unrelated job finished, but must never authorize replay of
+// our own unconfirmed submission. Return true only for the requested LCID.
+func (c *client) settleLanguageJob(ctx context.Context, host string, blocking languageJob, job *installation, code int64) (bool, error) {
+	target := code
+	if job.code != 0 {
+		target = job.code
+	}
+	var err error
+	if blocking.pending {
+		err = c.waitForLanguage(ctx, host, blocking.id, target)
+	} else {
+		err = c.confirmLanguage(ctx, host, target)
+	}
+	if job.code == 0 && errors.Is(err, errLanguageNotVisible) {
+		return false, nil
+	}
+	if err != nil || target != code {
+		return false, err
+	}
+	job.code = 0
+	return true, nil
 }
 
 // A pending job always blocks a write. A recently completed job only needs
 // one settling window per decision, even if it still appears on the next read.
-func (c *client) blockingLanguageJob(ctx context.Context, host, settled string) (id string, pending bool, err error) {
-	id, err = c.pendingLanguage(ctx, host)
-	if err != nil {
-		return "", false, err
-	}
-	if id != "" {
-		if id == settled {
-			return "", false, errLanguageBusy
-		}
-		return id, true, nil
+func (c *client) blockingLanguageJob(ctx context.Context, host, settled string) (languageJob, error) {
+	id, err := c.pendingLanguage(ctx, host)
+	if err != nil || id != "" {
+		return languageJob{id: id, pending: id != ""}, err
 	}
 	id, err = c.recentLanguage(ctx, host)
 	if id == settled {
 		id = ""
 	}
-	return id, false, err
+	return languageJob{id: id}, err
+}
+
+// A no-wait caller can only proceed past a failed or canceled job,
+// and must recheck before submitting.
+func (c *client) checkNoWaitSubmission(ctx context.Context, host string, job *installation) error {
+	_, err := c.languageJobSucceeded(ctx, host, job.id)
+	switch {
+	case errors.Is(err, errLanguageFailed), errors.Is(err, errLanguageCanceled):
+		job.code, job.id = 0, ""
+		return nil
+	case err == nil, languageJobNotFound(err):
+		// Even success is busy until the installed list catches up.
+		return errLanguageBusy
+	default:
+		return err
+	}
 }
 
 // Only forget a locally submitted job on confirmed installation or an
