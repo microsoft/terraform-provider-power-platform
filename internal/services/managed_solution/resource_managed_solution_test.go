@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/jarcoal/httpmock"
 	"github.com/microsoft/terraform-provider-power-platform/internal/helpers"
 	"github.com/microsoft/terraform-provider-power-platform/internal/mocks"
@@ -107,6 +108,62 @@ resource "powerplatform_managed_solution" "solution" {
 					resource.TestCheckResourceAttr("powerplatform_managed_solution.solution", "connection_references.%", "1"),
 					resource.TestCheckResourceAttrPair("powerplatform_managed_solution.solution", "connection_references.terr_SolutionConnectionReference", "powerplatform_connection.dataverse_connection", "id"),
 				),
+			},
+		},
+	})
+}
+
+func TestAccManagedSolutionResource_Validate_Create_WithoutConnectionReferences(t *testing.T) {
+	solutionPath, err := filepath.Abs("../solution/tests/resource/Test_Files/TerraformSimpleTestSolution_1_0_0_1_managed.zip")
+	if err != nil {
+		t.Fatalf("failed to resolve solution path: %v", err)
+	}
+
+	const solution = "powerplatform_managed_solution.solution"
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: mocks.TestAccProtoV6ProviderFactories,
+		ExternalProviders: map[string]resource.ExternalProvider{
+			"time": {Source: "hashicorp/time"},
+		},
+		Steps: []resource.TestStep{
+			{
+				Config: fmt.Sprintf(`
+resource "powerplatform_environment" "environment" {
+  display_name     = "%s-tf1353"
+  location         = "switzerland"
+  environment_type = "Sandbox"
+  dataverse = {
+    language_code     = "1033"
+    currency_code     = "USD"
+    security_group_id = "00000000-0000-0000-0000-000000000000"
+  }
+}
+
+# Wait for the new Dataverse organization to accept asynchronous imports.
+resource "time_sleep" "wait_for_dataverse" {
+  create_duration = "240s"
+  depends_on      = [powerplatform_environment.environment]
+}
+
+resource "powerplatform_managed_solution" "solution" {
+  environment_id = powerplatform_environment.environment.id
+  unique_name    = "TerraformSimpleTestSolution"
+  version        = "1.0.0.1"
+  source         = { path = %q }
+
+  depends_on = [time_sleep.wait_for_dataverse]
+}
+`, mocks.TestName(), solutionPath),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestMatchResourceAttr(solution, "solution_id", regexp.MustCompile(helpers.GuidRegex)),
+					resource.TestCheckResourceAttrPair(solution, "environment_id", "powerplatform_environment.environment", "id"),
+					resource.TestCheckResourceAttr(solution, "unique_name", "TerraformSimpleTestSolution"),
+					resource.TestCheckResourceAttr(solution, "version", "1.0.0.1"),
+					resource.TestCheckNoResourceAttr(solution, "connection_references"),
+				),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PostApplyPostRefresh: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
 			},
 		},
 	})
