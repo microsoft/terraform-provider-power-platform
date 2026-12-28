@@ -1,0 +1,5 @@
+kind: fixed
+body: powerplatform_data_record now plans a replacement instead of an in-place update when the table's primary id column in `columns` is set to a different GUID than the managed record, which failed with "Provider produced inconsistent result after apply" and left the original record behind
+time: 2026-12-14T14:30:00.000000000Z
+custom:
+    Issue: "1352"
