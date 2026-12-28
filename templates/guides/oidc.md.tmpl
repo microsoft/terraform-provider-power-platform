@@ -123,7 +123,9 @@ Whether using OIDC with a generic token, GitHub Action, or Azure DevOps Pipeline
 
 ### Generic OIDC token
 
-With `use_oidc = true`, the provider looks for an ID token in this order:
+With `use_oidc = true`, if you specify an Azure DevOps service connection ID through `azdo_service_connection_id` or `POWER_PLATFORM_AZDO_SERVICE_CONNECTION_ID`, the provider uses Azure DevOps workload identity federation and ignores any supplied ID token or token file.
+
+Without a service connection ID, the provider looks for an ID token in this order:
 
 1. A token supplied through `oidc_token` or `ARM_OIDC_TOKEN`.
 2. A file specified by `oidc_token_file_path` or `ARM_OIDC_TOKEN_FILE_PATH`. If the file cannot be read, authentication fails.
