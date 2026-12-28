@@ -101,6 +101,18 @@ jobs:
         go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.1.6
         go mod download
         
+    - name: Set up Terraform
+      uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+      with:
+        terraform_version: "1.11.4"
+        terraform_wrapper: false
+
+    - name: Verify Terraform and set the test framework CLI path
+      run: |
+        terraform version
+        terraform_path=$(command -v terraform)
+        echo "TF_ACC_TERRAFORM_PATH=$terraform_path" >> "$GITHUB_ENV"
+
     - name: Run unit tests
       run: |
         go clean -testcache
