@@ -203,9 +203,8 @@ func (r *DataRecordResource) Read(ctx context.Context, req resource.ReadRequest,
 		return
 	}
 
-	stateColumns := state.Columns.String()
 	stateRecordId := state.Id.ValueString()
-	columns, err := r.convertColumnsToState(ctx, &r.DataRecordClient, state.EnvironmentId.ValueString(), state.TableLogicalName.ValueString(), &stateRecordId, &stateColumns, newColumns)
+	columns, err := r.convertColumnsToState(ctx, &r.DataRecordClient, state.EnvironmentId.ValueString(), state.TableLogicalName.ValueString(), &stateRecordId, state.Columns, newColumns)
 	if err != nil {
 		resp.Diagnostics.AddError(fmt.Sprintf("Error converting columns to state: %s", err.Error()), err.Error())
 		return
@@ -471,13 +470,14 @@ func caseArrayOfAny(ctx context.Context, attrValue map[string]attr.Value, attrTy
 	return nil
 }
 
-func (r *DataRecordResource) convertColumnsToState(ctx context.Context, apiClient *client, environmentId, tableLogicalName string, recordid, recordColumns *string, columns map[string]any) (*basetypes.DynamicValue, error) {
+func (r *DataRecordResource) convertColumnsToState(ctx context.Context, apiClient *client, environmentId, tableLogicalName string, recordid *string, recordColumns types.Dynamic, columns map[string]any) (*basetypes.DynamicValue, error) {
 	var objectType = map[string]attr.Type{
 		"table_logical_name": types.StringType,
 		"data_record_id":     types.StringType,
 	}
 
-	mapColumns, err := convertResourceModelToMap(recordColumns)
+	stateColumns := recordColumns.String()
+	mapColumns, err := convertResourceModelToMap(&stateColumns)
 	if err != nil {
 		return nil, errors.New("error converting columns to map: " + err.Error())
 	}
@@ -509,6 +509,23 @@ func (r *DataRecordResource) convertColumnsToState(ctx context.Context, apiClien
 		default:
 		}
 	}
+
+	// Dynamic columns retain their Terraform collection type. Returning an object
+	// for a map would plan an update even when every refreshed value is unchanged.
+	if prior, ok := recordColumns.UnderlyingValue().(types.Map); ok {
+		elementType := prior.ElementType(ctx)
+		// JSON numbers are projected by caseFloat64; both types encode Terraform numbers.
+		if elementType.Equal(types.NumberType) {
+			elementType = types.Float64Type
+		}
+		columnMap, diags := types.MapValue(elementType, attributes)
+		if diags.HasError() {
+			return nil, fmt.Errorf("failed to create map value: %v", diags)
+		}
+		result := types.DynamicValue(columnMap)
+		return &result, nil
+	}
+
 	columnField, diags := types.ObjectValue(attributeTypes, attributes)
 	if diags.HasError() {
 		return nil, fmt.Errorf("failed to create object value: %v", diags)

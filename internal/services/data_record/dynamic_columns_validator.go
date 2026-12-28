@@ -65,6 +65,11 @@ func (v DynamicsColumnsValidator) Validate(ctx context.Context, config tfsdk.Con
 		return diags
 	}
 
+	// During validation a variable can have a known collection type but no value yet.
+	if dynamicColumns.IsNull() || dynamicColumns.IsUnknown() || dynamicColumns.IsUnderlyingValueUnknown() {
+		return diags
+	}
+
 	terraformDynamicColumns, err := dynamicColumns.UnderlyingValue().ToTerraformValue(ctx)
 	if err != nil {
 		diags.AddError("Failed to convert dynamic columns to terraform value", err.Error())
