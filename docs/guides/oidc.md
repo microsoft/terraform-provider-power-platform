@@ -14,7 +14,7 @@ The Power Platform provider can use a Service Principal with OpenID Connect (OID
 1. [Create an app registration for the Power Platform Terraform Provider](app_registration.md)
 1. Register the App Registration with the Power Platform. This task can be performed using [the provider itself](/resources/admin_management_application.md) or [PowerShell](https://learn.microsoft.com/power-platform/admin/powershell-create-service-principal).
 1. [Create a trust relationship between your CI/CD pipeline and the app registration](https://learn.microsoft.com/entra/workload-id/workload-identity-federation-create-trust?pivots=identity-wif-apps-methods-azp)
-1. Configure the provider to use OIDC with the following code:
+1. Set `POWER_PLATFORM_TENANT_ID` and `POWER_PLATFORM_CLIENT_ID` in the workflow, then enable OIDC in the provider:
 
     ```terraform
     provider "powerplatform" {
@@ -49,18 +49,16 @@ Creation of the Service connection in Azure DevOps can be done automatically or 
 1. Create an Azure Resource Manager Service Connection in Azure DevOps using the [Create an app registration with workload identity federation (automatic)](https://learn.microsoft.com/azure/devops/pipelines/library/connect-to-azure?view=azure-devops#create-an-app-registration-with-workload-identity-federation-automatic). This will automatically create an App Registration with workload identity federation. Once created, you will need the Service Connection ID number that appears below the Service Connection name "ID:XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX", you will also need the Azure "Application (client) ID" of the service connection that you just create.
 1. Configure the [App Permissions](guides/app_registration.md).
 1. Register the App Registration with the Power Platform. This task can be performed using [the provider itself](/resources/admin_management_application.md) or [PowerShell](https://learn.microsoft.com/power-platform/admin/powershell-create-service-principal).
-1. Configure your Azure DevOps pipeline to use the Service Connection you created in step 1. This is done by adding the following variables to your pipeline:
+1. Set the pipeline variable `SERVICE_CONNECTION_ID` to the service connection's GUID. Map these environment variables on the task that runs Terraform:
 
     ```yaml
     env:
+      POWER_PLATFORM_AZDO_SERVICE_CONNECTION_ID: $(SERVICE_CONNECTION_ID)
       ARM_OIDC_REQUEST_TOKEN: $(System.AccessToken)
-      SYSTEM_ACCESSTOKEN: $(System.AccessToken)
       SYSTEM_OIDCREQUESTURI: $(System.OidcRequestUri)
-      POWER_PLATFORM_OIDC_REQUEST_URI: $(System.OidcRequestUri)
-      POWER_PLATFORM_OIDC_TOKEN: $(System.AccessToken)
     ```
 
-1. Configure the provider to use Azure DevOps Workload Identity Federation. This authentication option also requires values to be set in the `ARM_OIDC_REQUEST_TOKEN` and `POWER_PLATFORM_AZDO_SERVICE_CONNECTION_ID` environment variables, which should be configured in the AzDO pipeline itself. Note that this example sets some of the required properties in the provider configuration, but the whole configuration could also be performed using just environment variables.
+1. Enable OIDC and configure the tenant and client IDs for the service connection:
 
     ```terraform
     provider "powerplatform" {
@@ -77,18 +75,16 @@ Creation of the Service connection in Azure DevOps can be done automatically or 
 1. Create an [App Registration](guides/app_registration.md) or a [User-Managed Identity](https://learn.microsoft.com/entra/identity/managed-identities-azure-resources/overview). This resource will be used to manage the identity federation with Azure DevOps.
 1. Register the App Registration or Managed Identity with the Power Platform. This task can be performed using [the provider itself](/resources/admin_management_application.md) or [PowerShell](https://learn.microsoft.com/power-platform/admin/powershell-create-service-principal).
 1. [Complete the service connection configuration in Azure and Azure DevOps](https://learn.microsoft.com/azure/devops/pipelines/release/configure-workload-identity?view=azure-devops&tabs=managed-identity). Note that Azure DevOps may automatically generate the federated credential in Azure, depending on your permissions and Azure Subscription configuration.
-1. Configure your Azure DevOps pipeline to use the Service Connection you created in step 1. This is done by adding the following variables to your pipeline:
+1. Set the pipeline variable `SERVICE_CONNECTION_ID` to the service connection's GUID. Map these environment variables on the task that runs Terraform:
 
     ```yaml
     env:
+      POWER_PLATFORM_AZDO_SERVICE_CONNECTION_ID: $(SERVICE_CONNECTION_ID)
       ARM_OIDC_REQUEST_TOKEN: $(System.AccessToken)
-      SYSTEM_ACCESSTOKEN: $(System.AccessToken)
       SYSTEM_OIDCREQUESTURI: $(System.OidcRequestUri)
-      POWER_PLATFORM_OIDC_REQUEST_URI: $(System.OidcRequestUri)
-      POWER_PLATFORM_OIDC_TOKEN: $(System.AccessToken)
     ```
 
-1. Configure the provider to use Azure DevOps Workload Identity Federation. This authentication option also requires values to be set in the ARM_OIDC_REQUEST_TOKEN and POWER_PLATFORM_AZDO_SERVICE_CONNECTION_ID environment variables, which should be configured in the AzDO pipeline itself. Note that this example sets some of the required properties in the provider configuration, but the whole configuration could also be performed using just environment variables.
+1. Enable OIDC and configure the tenant and client IDs for the service connection:
 
     ```terraform
     provider "powerplatform" {
@@ -107,7 +103,7 @@ Now that we have our federated credential for Entra App and ready to use, it's p
 
 ### Environment Variables
 
-Whether using OIDC with a generic token, GitHub Action, or Azure DevOps Pipeline, you need these common environment variables shown in the examples below.
+You can set `client_id`, `tenant_id` and `use_oidc` in the provider block or use the environment variables below. For each setting, an explicit provider value takes precedence over the corresponding environment variable.
 
     ```sh
     export POWER_PLATFORM_CLIENT_ID="XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX"
@@ -129,7 +125,7 @@ Without a service connection ID, the provider looks for an ID token in this orde
 
 1. A token supplied through `oidc_token` or `ARM_OIDC_TOKEN`.
 2. A file specified by `oidc_token_file_path` or `ARM_OIDC_TOKEN_FILE_PATH`. If the file cannot be read, authentication fails.
-3. A request to the OIDC provider. Only this option requires both `oidc_request_token` and `oidc_request_url`. You can also set them through `ARM_OIDC_REQUEST_TOKEN` and `ARM_OIDC_REQUEST_URL`, or use the GitHub Actions variables `ACTIONS_ID_TOKEN_REQUEST_TOKEN` and `ACTIONS_ID_TOKEN_REQUEST_URL`.
+3. A request to the OIDC provider. Only this option requires both `oidc_request_token` and `oidc_request_url`. For each omitted setting, the provider checks `ARM_OIDC_REQUEST_TOKEN` or `ARM_OIDC_REQUEST_URL` first, then the corresponding GitHub Actions variable `ACTIONS_ID_TOKEN_REQUEST_TOKEN` or `ACTIONS_ID_TOKEN_REQUEST_URL`.
 
 ### Pipeline Example of using OIDC with Azure DevOps with the task `Azure-CLI@2`
 
@@ -173,21 +169,18 @@ steps:
       export TF_VAR_arm_subscription_id=$ARM_SUBSCRIPTION_ID
       export TF_VAR_arm_tenant_id=$ARM_TENANT_ID
       export ARM_ADO_PIPELINE_SERVICE_CONNECTION_ID=$SERVICE_CONNECTION_ID
-      # export Power Platform variables for authentication
-      export TF_VAR_power_platform_client_id=$POWER_PLATFORM_CLIENT_ID
-      export TF_VAR_power_platform_tenant_id=$POWER_PLATFORM_TENANT_ID
-      export POWER_PLATFORM_AZDO_SERVICE_CONNECTION_ID=$SERVICE_CONNECTION_ID
 
       # Terraform CLI installation and commands
 
   env:
+    POWER_PLATFORM_USE_OIDC: "true"
+    POWER_PLATFORM_CLIENT_ID: $(POWER_PLATFORM_CLIENT_ID)
+    POWER_PLATFORM_TENANT_ID: $(POWER_PLATFORM_TENANT_ID)
+    POWER_PLATFORM_AZDO_SERVICE_CONNECTION_ID: $(SERVICE_CONNECTION_ID)
     ARM_OIDC_REQUEST_TOKEN: $(System.AccessToken)
-    SYSTEM_ACCESSTOKEN: $(System.AccessToken)
     SYSTEM_OIDCREQUESTURI: $(System.OidcRequestUri)
-    POWER_PLATFORM_OIDC_REQUEST_URI: $(System.OidcRequestUri)
-    POWER_PLATFORM_OIDC_TOKEN: $(System.AccessToken)
 
 ```
 
-*Note: The `System.AccessToken`and `System.OidcRequestUri`, variables are automatically set by Azure DevOps and does not need to be configured manually.*
+Azure DevOps supplies `System.AccessToken` and `System.OidcRequestUri`. Map them as shown above: the provider passes the job access token to the Azure Pipelines credential, which reads `SYSTEM_OIDCREQUESTURI` to request an ID token. Do not use the job access token as `ARM_OIDC_TOKEN`.
 
