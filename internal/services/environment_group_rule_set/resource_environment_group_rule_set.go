@@ -62,7 +62,7 @@ func (r *environmentGroupRuleSetResource) Schema(ctx context.Context, req resour
 	ctx, exitContext := helpers.EnterRequestContext(ctx, r.TypeInfo, req)
 	defer exitContext()
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Allows the creation of environment group rulesets. See [Power Platform documentation](https://learn.microsoft.com/power-platform/admin/environment-groups) for more information on the available rules that can be applied to an environment group.",
+		MarkdownDescription: "Allows the creation of environment group rulesets. See [Power Platform documentation](https://learn.microsoft.com/power-platform/admin/environment-groups) for more information on the available rules that can be applied to an environment group. Use `powerplatform_environment_group_rule` for other policy rules. Do not manage a rule ID handled by this resource with both resources.",
 		Attributes: map[string]schema.Attribute{
 			"timeouts": timeouts.Attributes(ctx, timeouts.Opts{
 				Create: true,
@@ -457,6 +457,8 @@ func (r *environmentGroupRuleSetResource) applyPolicyRules(ctx context.Context, 
 	}
 
 	environmentGroupId := model.EnvironmentGroupId.ValueString()
+	unlock := lockGroupPolicy(environmentGroupId)
+	defer unlock()
 	assignments, err := r.EnvironmentGroupRuleSetClient.listAssignmentsByEnvironmentGroup(ctx, environmentGroupId)
 	if err != nil {
 		return "", fmt.Errorf("failed to check existing policy assignments: %w", err)
@@ -511,6 +513,8 @@ func (r *environmentGroupRuleSetResource) applyPolicyRules(ctx context.Context, 
 // releasePolicy deletes the policy when this resource created it, otherwise it only strips
 // the rule sets this resource manages so pre-existing configuration survives.
 func (r *environmentGroupRuleSetResource) releasePolicy(ctx context.Context, policyId, environmentGroupId string) error {
+	unlock := lockGroupPolicy(environmentGroupId)
+	defer unlock()
 	existingPolicy, err := r.EnvironmentGroupRuleSetClient.getPolicy(ctx, policyId)
 	if err != nil {
 		if errors.Is(err, customerrors.ErrObjectNotFound) {
@@ -519,7 +523,8 @@ func (r *environmentGroupRuleSetResource) releasePolicy(ctx context.Context, pol
 		return err
 	}
 
-	if existingPolicy.Name == terraformManagedPolicyName(environmentGroupId) {
+	// Never delete a policy out from under individual rule resources.
+	if existingPolicy.Name == terraformManagedPolicyName(environmentGroupId) && len(mergePolicyRuleSets(existingPolicy.RuleSets, nil)) == 0 {
 		// A policy cannot be deleted while it still has assignments.
 		tflog.Debug(ctx, fmt.Sprintf("Deleting rule-based policy %s created for environment group %s", policyId, environmentGroupId))
 		if err := r.EnvironmentGroupRuleSetClient.deleteEnvironmentGroupAssignment(ctx, policyId, environmentGroupId); err != nil {
@@ -624,6 +629,10 @@ func (r *environmentGroupRuleSetResource) Read(ctx context.Context, req resource
 		return
 	}
 
+	// A policy containing only individual rules does not back this resource.
+	if policy != nil && len(mergePolicyRuleSets(policy.RuleSets, nil)) == len(policy.RuleSets) {
+		policy = nil
+	}
 	if ruleSet == nil && policy == nil {
 		resp.State.RemoveResource(ctx)
 		return

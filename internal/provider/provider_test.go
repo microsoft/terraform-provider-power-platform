@@ -112,6 +112,7 @@ func TestUnitPowerPlatformProviderHasChildResources_Basic(t *testing.T) {
 		connection.NewConnectionResource(),
 		connection.NewConnectionShareResource(),
 		admin_management_application.NewAdminManagementApplicationResource(),
+		environment_group_rule_set.NewEnvironmentGroupRuleResource(),
 		environment_group_rule_set.NewEnvironmentGroupRuleSetResource(),
 		enterprise_policy.NewEnterpisePolicyResource(),
 		copilot_studio_application_insights.NewCopilotStudioApplicationInsightsResource(),

@@ -1,0 +1,5 @@
+kind: added
+body: New `powerplatform_environment_group_rule` resource to manage individual rules on an environment group policy.
+time: 2026-12-28T10:48:33.694980469Z
+custom:
+    Issue: "1360"
