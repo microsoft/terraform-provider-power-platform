@@ -75,6 +75,26 @@ func mockRuleBasedPolicy() {
 			return httpmock.NewStringResponse(http.StatusOK, ""), nil
 		})
 
+	httpmock.RegisterRegexpResponder("GET", regexp.MustCompile(base+`/[0-9a-f-]+/assignments`),
+		func(_ *http.Request) (*http.Response, error) {
+			return httpmock.NewStringResponse(http.StatusOK, fmt.Sprintf(`{"value":[{"policyId":%q,"resourceId":%q,"resourceType":"EnvironmentGroup"}]}`, mockPolicyId, groupID)), nil
+		})
+
+	httpmock.RegisterRegexpResponder("PATCH", regexp.MustCompile(base+`/[0-9a-f-]+\?`),
+		func(req *http.Request) (*http.Response, error) {
+			body := readBody(req)
+			incoming := asRuleSets(body)
+			merged := []any{incoming[0]}
+			for _, rule := range asRuleSets(policy) {
+				if rule["id"] != incoming[0]["id"] {
+					merged = append(merged, rule)
+				}
+			}
+			body["ruleSets"] = merged
+			store(body)
+			return httpmock.NewJsonResponse(http.StatusOK, policy)
+		})
+
 	httpmock.RegisterRegexpResponder("PUT", regexp.MustCompile(base+`/[0-9a-f-]+\?`),
 		func(req *http.Request) (*http.Response, error) {
 			store(readBody(req))

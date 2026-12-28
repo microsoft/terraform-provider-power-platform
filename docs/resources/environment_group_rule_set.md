@@ -3,12 +3,12 @@
 page_title: "powerplatform_environment_group_rule_set Resource - Power Platform"
 subcategory: ""
 description: |-
-  Allows the creation of environment group rulesets. See Power Platform documentation https://learn.microsoft.com/power-platform/admin/environment-groups for more information on the available rules that can be applied to an environment group.
+  Allows the creation of environment group rulesets. See Power Platform documentation https://learn.microsoft.com/power-platform/admin/environment-groups for more information on the available rules that can be applied to an environment group. Use powerplatform_environment_group_rule for other policy rules. Do not manage a rule ID handled by this resource with both resources.
 ---
 
 # powerplatform_environment_group_rule_set (Resource)
 
-Allows the creation of environment group rulesets. See [Power Platform documentation](https://learn.microsoft.com/power-platform/admin/environment-groups) for more information on the available rules that can be applied to an environment group.
+Allows the creation of environment group rulesets. See [Power Platform documentation](https://learn.microsoft.com/power-platform/admin/environment-groups) for more information on the available rules that can be applied to an environment group. Use `powerplatform_environment_group_rule` for other policy rules. Do not manage a rule ID handled by this resource with both resources.
 
 ## Example Usage
 

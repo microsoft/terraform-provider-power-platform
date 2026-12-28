@@ -421,6 +421,7 @@ func (p *PowerPlatformProvider) Resources(ctx context.Context) []func() resource
 		func() resource.Resource { return connection.NewConnectionShareResource() },
 		func() resource.Resource { return environment_groups.NewEnvironmentGroupResource() },
 		func() resource.Resource { return admin_management_application.NewAdminManagementApplicationResource() },
+		func() resource.Resource { return environment_group_rule_set.NewEnvironmentGroupRuleResource() },
 		func() resource.Resource { return environment_group_rule_set.NewEnvironmentGroupRuleSetResource() },
 		func() resource.Resource { return enterprise_policy.NewEnterpisePolicyResource() },
 		func() resource.Resource {

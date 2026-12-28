@@ -274,5 +274,8 @@ func (client *Client) listAssignmentsByEnvironmentGroup(ctx context.Context, gro
 		return nil, fmt.Errorf("failed to list assignments by environment group: %w", err)
 	}
 
+	if response.NextLink != "" || response.Value == nil {
+		return nil, fmt.Errorf("incomplete assignments for group %s", groupId)
+	}
 	return response.Value, nil
 }

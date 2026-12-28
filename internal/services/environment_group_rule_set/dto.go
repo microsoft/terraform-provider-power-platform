@@ -4,6 +4,7 @@
 package environment_group_rule_set
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -709,16 +710,26 @@ type policyRuleSetDto struct {
 	Inputs  map[string]any `json:"inputs"`
 }
 
+// Keep numbers in opaque rules exact, including when the rule-set resource merges them.
+func (rs *policyRuleSetDto) UnmarshalJSON(raw []byte) error {
+	type plain policyRuleSetDto
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	return decoder.Decode((*plain)(rs))
+}
+
 type ruleAssignmentDto struct {
-	PolicyId     string `json:"policyId"`
-	ResourceId   string `json:"resourceId"`
-	ResourceType string `json:"resourceType"`
-	RuleSetCount int    `json:"ruleSetCount"`
-	TenantId     string `json:"tenantId"`
+	AssignmentOverrides []json.RawMessage `json:"assignmentOverrides"`
+	PolicyId            string            `json:"policyId"`
+	ResourceId          string            `json:"resourceId"`
+	ResourceType        string            `json:"resourceType"`
+	RuleSetCount        int               `json:"ruleSetCount"`
+	TenantId            string            `json:"tenantId"`
 }
 
 type ruleAssignmentsResponseDto struct {
-	Value []ruleAssignmentDto `json:"value"`
+	NextLink string              `json:"nextLink"`
+	Value    []ruleAssignmentDto `json:"value"`
 }
 
 type policyAssignmentRequestDto struct {
@@ -1083,6 +1094,8 @@ func convertContentSecurityPolicyDtoToModel(ruleSets []policyRuleSetDto) (basety
 
 	var options int64
 	switch n := inputs[CSP_OPTIONS_KEY].(type) {
+	case json.Number:
+		options, _ = n.Int64()
 	case float64:
 		options = int64(n)
 	case int64:
