@@ -141,9 +141,12 @@ func TestAccDataRecordResource_Validate_Create(t *testing.T) {
 	})
 }
 
-func TestUnitDataRecordResource_Validate_Create(t *testing.T) {
+const accountReadURL = `https://00000000-0000-0000-0000-000000000001.crm4.dynamics.com/api/data/v9.2/accounts%2800000000-0000-0000-0000-000000000020%29`
+
+func registerContactAndAccountCreateMocks(t *testing.T) {
+	t.Helper()
 	httpmock.Activate()
-	defer httpmock.DeactivateAndReset()
+	t.Cleanup(httpmock.DeactivateAndReset)
 
 	httpmock.RegisterResponder("GET", `https://api.bap.microsoft.com/providers/Microsoft.BusinessAppPlatform/scopes/admin/environments/00000000-0000-0000-0000-000000000001?api-version=2023-06-01`,
 		func(req *http.Request) (*http.Response, error) {
@@ -185,7 +188,7 @@ func TestUnitDataRecordResource_Validate_Create(t *testing.T) {
 			return httpmock.NewStringResponse(http.StatusOK, httpmock.File("tests/resource/Validate_Create/get_contact_00000000-0000-0000-0000-000000000010.json").String()), nil
 		})
 
-	httpmock.RegisterResponder("GET", `https://00000000-0000-0000-0000-000000000001.crm4.dynamics.com/api/data/v9.2/accounts%2800000000-0000-0000-0000-000000000020%29`,
+	httpmock.RegisterResponder("GET", accountReadURL,
 		func(req *http.Request) (*http.Response, error) {
 			return httpmock.NewStringResponse(http.StatusOK, httpmock.File("tests/resource/Validate_Create/get_account_00000000-0000-0000-0000-000000000020.json").String()), nil
 		})
@@ -208,6 +211,57 @@ func TestUnitDataRecordResource_Validate_Create(t *testing.T) {
 		func(req *http.Request) (*http.Response, error) {
 			return httpmock.NewStringResponse(http.StatusNoContent, ""), nil
 		})
+}
+
+func TestUnitDataRecordResource_NestedLookupColumns(t *testing.T) {
+	const lookup = `{
+		table_logical_name = "contact"
+		data_record_id = "00000000-0000-0000-0000-000000000010"
+	}`
+	const address = "powerplatform_data_record.account"
+	for _, tc := range []struct{ name, columns string }{
+		{"map in map", "tomap({ primarycontactid = tomap(" + lookup + ") })"},
+		{"map in object", "{ primarycontactid = tomap(" + lookup + ") }"},
+		{"object in map", "tomap({ primarycontactid = " + lookup + " })"},
+		{"object in object", "{ primarycontactid = " + lookup + " }"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			registerContactAndAccountCreateMocks(t)
+			resource.Test(t, resource.TestCase{
+				IsUnitTest:               true,
+				ProtoV6ProviderFactories: mocks.TestUnitTestProtoV6ProviderFactories,
+				Steps: []resource.TestStep{
+					{
+						Config: fmt.Sprintf(`
+							resource "powerplatform_data_record" "account" {
+								environment_id = "00000000-0000-0000-0000-000000000001"
+								table_logical_name = "account"
+								columns = %s
+							}
+						`, tc.columns),
+						Check: resource.TestCheckResourceAttr(address, "columns.primarycontactid.table_logical_name", "contact"),
+					},
+					{
+						// A different lookup target must still be read from Dataverse.
+						PreConfig: func() {
+							httpmock.RegisterResponder("GET", accountReadURL, httpmock.NewStringResponder(http.StatusOK,
+								`{"_primarycontactid_value":"00000000-0000-0000-0000-000000000011"}`))
+						},
+						RefreshState:       true,
+						ExpectNonEmptyPlan: true,
+						Check:              resource.TestCheckResourceAttr(address, "columns.primarycontactid.data_record_id", "00000000-0000-0000-0000-000000000011"),
+						RefreshPlanChecks: resource.RefreshPlanChecks{
+							PostRefresh: []plancheck.PlanCheck{plancheck.ExpectResourceAction(address, plancheck.ResourceActionUpdate)},
+						},
+					},
+				},
+			})
+		})
+	}
+}
+
+func TestUnitDataRecordResource_Validate_Create(t *testing.T) {
+	registerContactAndAccountCreateMocks(t)
 
 	resource.Test(t, resource.TestCase{
 		IsUnitTest:               true,

@@ -15,6 +15,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -401,25 +402,27 @@ func caseString(ctx context.Context, columnValue any, attrValue map[string]attr.
 	attrType[key] = types.StringType
 }
 
-func caseMapStringOfAny(ctx context.Context, columnValue any, attrValue map[string]attr.Value, attrType map[string]attr.Type, key, entityLogicalName string, objectType map[string]attr.Type) {
-	value, ok := columnValue.(string)
-	if !ok {
-		tflog.Debug(ctx, "caseMapStringOfAny: failed to cast value to string", map[string]any{"key": key, "value_type": fmt.Sprintf("%T", columnValue)})
-		return
+// A lookup can itself be a map or an object, independently of the outer columns.
+// Use the prior type for the shape only; both values come from Dataverse.
+func refreshedLookup(ctx context.Context, columns types.Dynamic, key, entityLogicalName, dataRecordID string, objectType map[string]attr.Type) (attr.Value, diag.Diagnostics) {
+	var lookupType attr.Type
+	switch prior := columns.UnderlyingValue().(type) {
+	case types.Map:
+		lookupType = prior.ElementType(ctx)
+	case types.Object:
+		lookupType = prior.AttributeTypes(ctx)[key]
+	default:
+		// Without a prior type, keep the original object representation.
 	}
-	dataRecordId := value
-	nestedObjectType := types.ObjectType{
-		AttrTypes: objectType,
+
+	values := map[string]attr.Value{
+		"table_logical_name": types.StringValue(entityLogicalName),
+		"data_record_id":     types.StringValue(dataRecordID),
 	}
-	nestedObjectValue, _ := types.ObjectValue(
-		objectType,
-		map[string]attr.Value{
-			"table_logical_name": types.StringValue(entityLogicalName),
-			"data_record_id":     types.StringValue(dataRecordId),
-		},
-	)
-	attrType[key] = nestedObjectType
-	attrValue[key] = nestedObjectValue
+	if _, ok := lookupType.(types.MapType); ok {
+		return types.MapValue(types.StringType, values)
+	}
+	return types.ObjectValue(objectType, values)
 }
 
 func caseArrayOfAny(ctx context.Context, attrValue map[string]attr.Value, attrType map[string]attr.Type,
@@ -500,7 +503,16 @@ func (r *DataRecordResource) convertColumnsToState(ctx context.Context, apiClien
 			if err != nil {
 				return nil, errors.New("error getting entity relation definition info: " + err.Error())
 			}
-			caseMapStringOfAny(ctx, columns[fmt.Sprintf("_%s_value", key)], attributes, attributeTypes, key, entityLogicalName, objectType)
+			dataRecordID, ok := columns[fmt.Sprintf("_%s_value", key)].(string)
+			if !ok {
+				continue
+			}
+			lookup, diags := refreshedLookup(ctx, recordColumns, key, entityLogicalName, dataRecordID, objectType)
+			if diags.HasError() {
+				return nil, fmt.Errorf("failed to create lookup value for %s: %v", key, diags)
+			}
+			attributes[key] = lookup
+			attributeTypes[key] = lookup.Type(ctx)
 		case []any:
 			err := caseArrayOfAny(ctx, attributes, attributeTypes, apiClient, objectType, key, environmentId, tableLogicalName, *recordid)
 			if err != nil {
