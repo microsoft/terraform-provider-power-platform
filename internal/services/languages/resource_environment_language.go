@@ -54,7 +54,8 @@ func (r *Resource) Schema(ctx context.Context, req resource.SchemaRequest, resp 
 	ctx, exit := helpers.EnterRequestContext(ctx, r.TypeInfo, req)
 	defer exit()
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Manages one additional [Dataverse language](https://learn.microsoft.com/power-platform/admin/enable-languages). If the language is already installed, Terraform adopts it without reinstalling it. Destroying the resource removes the language, including an adopted language. Create and delete each default to a 150-minute timeout. A timed-out installation may continue in Dataverse; check its status before applying again.",
+		MarkdownDescription: "Manages one additional [Dataverse language](https://learn.microsoft.com/power-platform/admin/enable-languages). If the language is already installed, Terraform adopts it without reinstalling it. Destroying the resource removes the language, including an adopted language. Create and delete each default to a 150-minute timeout. A timed-out installation may continue in Dataverse; check its status before applying again.\n\n" +
+			"The provider coordinates installations per environment within one provider process. After a restart, it checks Dataverse for pending and recently completed jobs and allows up to one minute for the language list to catch up. A job name does not identify its language. There is no lock across processes: avoid concurrent applies against the same environment and verify uncertain submissions in Dataverse before retrying.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:            true,
@@ -77,7 +78,7 @@ func (r *Resource) Schema(ctx context.Context, req resource.SchemaRequest, resp 
 				Optional:            true,
 				Computed:            true,
 				Default:             booldefault.StaticBool(true),
-				MarkdownDescription: "Wait for asynchronous installation to succeed. Defaults to `true`. When `false`, a refresh shows the language as missing until installed. Wait for installation to finish before applying again. The provider will not start another installation while a ProvisionLanguage job is pending.",
+				MarkdownDescription: "Wait for asynchronous installation to succeed. Defaults to `true`. When `false`, a refresh shows the language as missing until installed. Wait for installation to finish before applying again. If another installation is running or settling, a no-wait create reports that the environment is busy rather than queuing another job.",
 			},
 			"cleanup_language_rows": schema.BoolAttribute{
 				Optional:            true,
@@ -148,6 +149,7 @@ func (r *Resource) Read(ctx context.Context, req resource.ReadRequest, resp *res
 		resp.State.RemoveResource(ctx)
 		return
 	}
+	observeInstalled(host, code)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 

@@ -4,11 +4,14 @@ page_title: "powerplatform_environment_language Resource - Power Platform"
 subcategory: ""
 description: |-
   Manages one additional Dataverse language https://learn.microsoft.com/power-platform/admin/enable-languages. If the language is already installed, Terraform adopts it without reinstalling it. Destroying the resource removes the language, including an adopted language. Create and delete each default to a 150-minute timeout. A timed-out installation may continue in Dataverse; check its status before applying again.
+  The provider coordinates installations per environment within one provider process. After a restart, it checks Dataverse for pending and recently completed jobs and allows up to one minute for the language list to catch up. A job name does not identify its language. There is no lock across processes: avoid concurrent applies against the same environment and verify uncertain submissions in Dataverse before retrying.
 ---
 
 # powerplatform_environment_language (Resource)
 
 Manages one additional [Dataverse language](https://learn.microsoft.com/power-platform/admin/enable-languages). If the language is already installed, Terraform adopts it without reinstalling it. Destroying the resource removes the language, including an adopted language. Create and delete each default to a 150-minute timeout. A timed-out installation may continue in Dataverse; check its status before applying again.
+
+The provider coordinates installations per environment within one provider process. After a restart, it checks Dataverse for pending and recently completed jobs and allows up to one minute for the language list to catch up. A job name does not identify its language. There is no lock across processes: avoid concurrent applies against the same environment and verify uncertain submissions in Dataverse before retrying.
 
 ## Example Usage
 
@@ -52,7 +55,7 @@ resource "powerplatform_environment_language" "german" {
 
 - `cleanup_language_rows` (Boolean) Delete the language's customizations when removing the language. Defaults to `false`.
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
-- `wait_for_completion` (Boolean) Wait for asynchronous installation to succeed. Defaults to `true`. When `false`, a refresh shows the language as missing until installed. Wait for installation to finish before applying again. The provider will not start another installation while a ProvisionLanguage job is pending.
+- `wait_for_completion` (Boolean) Wait for asynchronous installation to succeed. Defaults to `true`. When `false`, a refresh shows the language as missing until installed. Wait for installation to finish before applying again. If another installation is running or settling, a no-wait create reports that the environment is busy rather than queuing another job.
 
 ### Read-Only
 

@@ -23,9 +23,7 @@ const (
 	languageAddress = "powerplatform_environment_language.extra"
 	environmentID   = "00000000-0000-0000-0000-000000000001"
 	environmentURL  = "https://api.bap.microsoft.com/providers/Microsoft.BusinessAppPlatform/scopes/admin/environments/" + environmentID
-	dataverseURL    = "https://example.crm4.dynamics.com/api/data/v9.2/"
 	operationID     = "11111111-1111-1111-1111-111111111111"
-	operationURL    = dataverseURL + "asyncoperations%28" + operationID + "%29?%24select=statecode%2Cstatuscode"
 )
 
 func languageConfig(options string) string {
@@ -62,30 +60,33 @@ resource "powerplatform_environment_language" "extra" {
 }
 
 type languageServer struct {
-	installed               bool
-	code                    int
-	creates, polls, deletes int
-	cleanup                 bool
+	dataverseURL, operationURL string
+	installed                  bool
+	code                       int
+	creates, polls, deletes    int
+	cleanup                    bool
 }
 
 func mockLanguageServer(t *testing.T) *languageServer {
 	t.Helper()
 	httpmock.Activate()
 	t.Cleanup(httpmock.DeactivateAndReset)
-	s := &languageServer{code: 1031}
-	metadata := httpmock.NewStringResponder(200, `{"location":"unitedstates","properties":{"linkedEnvironmentMetadata":{"instanceUrl":"https://example.crm4.dynamics.com/","baseLanguage":1033}}}`)
+	instance := "https://" + uuid.NewString() + ".crm4.dynamics.com/"
+	s := &languageServer{code: 1031, dataverseURL: instance + "api/data/v9.2/"}
+	s.operationURL = s.dataverseURL + "asyncoperations%28" + operationID + "%29?%24select=statecode%2Cstatuscode"
+	metadata := httpmock.NewStringResponder(200, `{"location":"unitedstates","properties":{"linkedEnvironmentMetadata":{"instanceUrl":"`+instance+`","baseLanguage":1033}}}`)
 	httpmock.RegisterResponder("GET", environmentURL, metadata)
 	httpmock.RegisterResponder("GET", strings.Replace(environmentURL, environmentID, operationID, 1), metadata)
 	httpmock.RegisterResponder("GET", "https://api.bap.microsoft.com/providers/Microsoft.BusinessAppPlatform/locations/unitedstates/environmentLanguages?api-version=2023-06-01", httpmock.NewStringResponder(200, `{"value":[{"properties":{"localeId":1031}},{"properties":{"localeId":1036}}]}`))
-	httpmock.RegisterResponder("GET", dataverseURL+"RetrieveProvisionedLanguages%28%29", func(*http.Request) (*http.Response, error) {
+	httpmock.RegisterResponder("GET", s.dataverseURL+"RetrieveProvisionedLanguages%28%29", func(*http.Request) (*http.Response, error) {
 		codes := []int{1033}
 		if s.installed {
 			codes = append(codes, s.code)
 		}
 		return httpmock.NewJsonResponse(200, map[string][]int{"RetrieveProvisionedLanguages": codes})
 	})
-	httpmock.RegisterResponder("GET", dataverseURL+"asyncoperations", httpmock.NewStringResponder(200, `{"value":[]}`))
-	httpmock.RegisterResponder("POST", dataverseURL+"ProvisionLanguageAsync", func(req *http.Request) (*http.Response, error) {
+	httpmock.RegisterResponder("GET", s.dataverseURL+"asyncoperations", httpmock.NewStringResponder(200, `{"value":[]}`))
+	httpmock.RegisterResponder("POST", s.dataverseURL+"ProvisionLanguageAsync", func(req *http.Request) (*http.Response, error) {
 		s.creates++
 		var body map[string]int
 		if err := json.NewDecoder(req.Body).Decode(&body); err != nil || (body["Language"] != 1031 && body["Language"] != 1036) || s.installed {
@@ -94,12 +95,12 @@ func mockLanguageServer(t *testing.T) *languageServer {
 		s.code = body["Language"]
 		return httpmock.NewJsonResponse(200, map[string]string{"AsyncOperationId": operationID})
 	})
-	httpmock.RegisterResponder("GET", operationURL, func(*http.Request) (*http.Response, error) {
+	httpmock.RegisterResponder("GET", s.operationURL, func(*http.Request) (*http.Response, error) {
 		s.polls++
 		s.installed = true
 		return httpmock.NewStringResponse(200, `{"statecode":3,"statuscode":30}`), nil
 	})
-	httpmock.RegisterResponder("POST", dataverseURL+"DeprovisionLanguage", func(req *http.Request) (*http.Response, error) {
+	httpmock.RegisterResponder("POST", s.dataverseURL+"DeprovisionLanguage", func(req *http.Request) (*http.Response, error) {
 		var body map[string]any
 		if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body["Language"] != float64(s.code) || body["CleanupLanguageRows"] != s.cleanup {
 			return nil, fmt.Errorf("unexpected deprovision request: %v", body)
@@ -140,7 +141,7 @@ func TestUnitEnvironmentLanguageResource_Adopt(t *testing.T) {
 
 func TestUnitEnvironmentLanguageResource_PendingInstallation(t *testing.T) {
 	s := mockLanguageServer(t)
-	httpmock.RegisterResponder("GET", dataverseURL+"asyncoperations?%24filter=name+eq+%27ProvisionLanguage%27+and+statecode+ne+3&%24select=asyncoperationid&%24top=1", httpmock.NewStringResponder(200, `{"value":[{"asyncoperationid":"`+operationID+`"}]}`))
+	httpmock.RegisterResponder("GET", s.dataverseURL+"asyncoperations?%24filter=name+eq+%27ProvisionLanguage%27+and+statecode+ne+3&%24select=asyncoperationid&%24top=1", httpmock.NewStringResponder(200, `{"value":[{"asyncoperationid":"`+operationID+`"}]}`))
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: mocks.TestUnitTestProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
@@ -208,7 +209,7 @@ func TestUnitEnvironmentLanguageResource_Validation(t *testing.T) {
 
 func TestUnitEnvironmentLanguageResource_MalformedResponse(t *testing.T) {
 	s := mockLanguageServer(t)
-	httpmock.RegisterResponder("GET", dataverseURL+"RetrieveProvisionedLanguages%28%29", httpmock.NewStringResponder(200, `{}`))
+	httpmock.RegisterResponder("GET", s.dataverseURL+"RetrieveProvisionedLanguages%28%29", httpmock.NewStringResponder(200, `{}`))
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: mocks.TestUnitTestProtoV6ProviderFactories,
 		Steps:                    []resource.TestStep{{Config: languageConfig(""), ExpectError: regexp.MustCompile("no language codes")}},
@@ -217,8 +218,8 @@ func TestUnitEnvironmentLanguageResource_MalformedResponse(t *testing.T) {
 }
 
 func TestUnitEnvironmentLanguageResource_InvalidOperationID(t *testing.T) {
-	mockLanguageServer(t)
-	httpmock.RegisterResponder("POST", dataverseURL+"ProvisionLanguageAsync", httpmock.NewStringResponder(200, `{"AsyncOperationId":"not-a-guid"}`))
+	s := mockLanguageServer(t)
+	httpmock.RegisterResponder("POST", s.dataverseURL+"ProvisionLanguageAsync", httpmock.NewStringResponder(200, `{"AsyncOperationId":"not-a-guid"}`))
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: mocks.TestUnitTestProtoV6ProviderFactories,
 		Steps:                    []resource.TestStep{{Config: languageConfig(""), ExpectError: regexp.MustCompile(`valid AsyncOperationId`)}},
@@ -241,7 +242,7 @@ func TestUnitEnvironmentLanguageResource_ImportValidation(t *testing.T) {
 
 func TestUnitEnvironmentLanguageResource_Timeout(t *testing.T) {
 	s := mockLanguageServer(t)
-	httpmock.RegisterResponder("GET", operationURL, httpmock.NewStringResponder(200, `{"statecode":2,"statuscode":20}`))
+	httpmock.RegisterResponder("GET", s.operationURL, httpmock.NewStringResponder(200, `{"statecode":2,"statuscode":20}`))
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: mocks.TestUnitTestProtoV6ProviderFactories,
 		Steps:                    []resource.TestStep{{Config: languageConfig(`timeouts = {create = "1s"}`), ExpectError: regexp.MustCompile(`context deadline\s+exceeded`)}},
@@ -256,7 +257,7 @@ func TestUnitEnvironmentLanguageResource_OperationFailure(t *testing.T) {
 	}{{31, "failed"}, {32, "canceled"}} {
 		t.Run(tc.message, func(t *testing.T) {
 			s := mockLanguageServer(t)
-			httpmock.RegisterResponder("GET", operationURL, httpmock.NewStringResponder(200, fmt.Sprintf(`{"statecode":3,"statuscode":%d}`, tc.status)))
+			httpmock.RegisterResponder("GET", s.operationURL, httpmock.NewStringResponder(200, fmt.Sprintf(`{"statecode":3,"statuscode":%d}`, tc.status)))
 			resource.UnitTest(t, resource.TestCase{ProtoV6ProviderFactories: mocks.TestUnitTestProtoV6ProviderFactories, Steps: []resource.TestStep{{Config: languageConfig(""), ExpectError: regexp.MustCompile(`operation .*` + tc.message)}}})
 			require.Equal(t, 1, s.creates)
 		})
