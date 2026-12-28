@@ -745,35 +745,49 @@ func TestUnitNewOidcCredential_ValidationErrors(t *testing.T) {
 	cfg := &config.ProviderConfig{}
 	auth := NewAuthBase(cfg)
 
-	_, err := auth.NewOidcCredential(&OidcCredentialOptions{})
-	require.Error(t, err)
+	_, err := auth.NewOidcCredential(&OidcCredentialOptions{TenantID: "tid", ClientID: "cid"})
+	require.EqualError(t, err, "request Token is required for OIDC credential")
 
-	_, err = auth.NewOidcCredential(&OidcCredentialOptions{RequestToken: "token"})
-	require.Error(t, err)
+	_, err = auth.NewOidcCredential(&OidcCredentialOptions{TenantID: "tid", ClientID: "cid", RequestUrl: "https://example.com"})
+	require.EqualError(t, err, "request Token is required for OIDC credential")
 
-	_, err = auth.NewOidcCredential(&OidcCredentialOptions{RequestToken: "token", RequestUrl: "https://example.com"})
-	require.Error(t, err)
+	_, err = auth.NewOidcCredential(&OidcCredentialOptions{TenantID: "tid", ClientID: "cid", RequestToken: "token"})
+	require.EqualError(t, err, "request URL is required for OIDC credential")
 
-	_, err = auth.NewOidcCredential(&OidcCredentialOptions{RequestToken: "token", RequestUrl: "https://example.com", TenantID: "tid"})
-	require.Error(t, err)
+	_, err = auth.NewOidcCredential(&OidcCredentialOptions{ClientID: "cid", Token: "direct-token"})
+	require.EqualError(t, err, "tenant is required for OIDC credential")
+
+	_, err = auth.NewOidcCredential(&OidcCredentialOptions{TenantID: "tid", TokenFilePath: "token"})
+	require.EqualError(t, err, "client is required for OIDC credential")
 }
 
 func TestUnitOidcCredential_GetAssertion(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
-	cred := &OidcCredential{token: "direct-token"}
-	token, err := cred.getAssertion(ctx)
-	require.NoError(t, err)
-	require.Equal(t, "direct-token", token)
-
-	tmp := t.TempDir()
-	filePath := filepath.Join(tmp, "token")
+	auth := NewAuthBase(&config.ProviderConfig{})
+	filePath := filepath.Join(t.TempDir(), "token")
 	require.NoError(t, os.WriteFile(filePath, []byte("file-token"), 0600))
-	cred = &OidcCredential{tokenFilePath: filePath}
-	token, err = cred.getAssertion(ctx)
-	require.NoError(t, err)
-	require.Equal(t, "file-token", token)
+
+	for _, tc := range []struct {
+		name    string
+		options OidcCredentialOptions
+		want    string
+	}{
+		{"direct", OidcCredentialOptions{Token: "direct-token"}, "direct-token"},
+		{"file", OidcCredentialOptions{TokenFilePath: filePath}, "file-token"},
+		{"direct before file", OidcCredentialOptions{Token: "direct-token", TokenFilePath: filePath}, "direct-token"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.options.TenantID = "tid"
+			tc.options.ClientID = "cid"
+			cred, err := auth.NewOidcCredential(&tc.options)
+			require.NoError(t, err)
+			token, err := cred.getAssertion(ctx)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, token)
+		})
+	}
 
 	successSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, "Bearer request-token", r.Header.Get("Authorization"))
@@ -784,10 +798,18 @@ func TestUnitOidcCredential_GetAssertion(t *testing.T) {
 	}))
 	defer successSrv.Close()
 
-	cred = &OidcCredential{requestToken: "request-token", requestUrl: successSrv.URL}
-	token, err = cred.getAssertion(ctx)
+	options := OidcCredentialOptions{TenantID: "tid", ClientID: "cid", RequestToken: "request-token", RequestUrl: successSrv.URL}
+	cred, err := auth.NewOidcCredential(&options)
+	require.NoError(t, err)
+	token, err := cred.getAssertion(ctx)
 	require.NoError(t, err)
 	require.Equal(t, "http-token", token)
+
+	options.TokenFilePath = filepath.Join(t.TempDir(), "missing")
+	cred, err = auth.NewOidcCredential(&options)
+	require.NoError(t, err)
+	_, err = cred.getAssertion(ctx)
+	require.ErrorIs(t, err, os.ErrNotExist)
 
 	errorSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)

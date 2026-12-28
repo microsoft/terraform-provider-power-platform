@@ -344,6 +344,12 @@ func configureUseOidc(ctx context.Context, p *PowerPlatformProvider, tenantId, c
 		tflog.Info(ctx, "Using Workload Identity Federation for Azure Pipelines")
 
 		p.Config.AzDOServiceConnectionID = azdoServiceConnectionId
+		if oidcToken != "" || oidcTokenFilePath != "" {
+			resp.Diagnostics.AddWarning(
+				"OIDC token or token file ignored",
+				"The provider is using the configured Azure DevOps service connection. Remove the service connection ID to use the supplied OIDC token or token file instead.",
+			)
+		}
 	} else { // OIDC
 		tflog.Info(ctx, "Using OpenID Connect for authentication")
 		validateProviderAttribute(resp, path.Root("tenant_id"), "tenant id", tenantId, constants.ENV_VAR_POWER_PLATFORM_TENANT_ID)

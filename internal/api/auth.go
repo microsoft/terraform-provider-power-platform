@@ -264,11 +264,13 @@ func (client *Auth) NewOidcCredential(options *OidcCredentialOptions) (*OidcCred
 		tokenFilePath: options.TokenFilePath,
 	}
 
-	if c.requestToken == "" {
-		return nil, errors.New("request Token is required for OIDC credential")
-	}
-	if c.requestUrl == "" {
-		return nil, errors.New("request URL is required for OIDC credential")
+	if c.token == "" && c.tokenFilePath == "" {
+		if c.requestToken == "" {
+			return nil, errors.New("request Token is required for OIDC credential")
+		}
+		if c.requestUrl == "" {
+			return nil, errors.New("request URL is required for OIDC credential")
+		}
 	}
 	if options.TenantID == "" {
 		return nil, errors.New("tenant is required for OIDC credential")
