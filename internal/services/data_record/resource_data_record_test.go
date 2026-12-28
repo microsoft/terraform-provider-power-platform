@@ -260,6 +260,121 @@ func TestUnitDataRecordResource_NestedLookupColumns(t *testing.T) {
 	}
 }
 
+func relationshipColumnsConfig(columns string) string {
+	return fmt.Sprintf(`
+		resource "powerplatform_data_record" "account" {
+			environment_id     = "00000000-0000-0000-0000-000000000001"
+			table_logical_name = "account"
+			columns            = %s
+		}
+	`, columns)
+}
+
+func TestUnitDataRecordResource_RelationshipColumns(t *testing.T) {
+	const lookup = `{ table_logical_name = "contact", data_record_id = "00000000-0000-0000-0000-000000000010" }`
+	for _, tc := range []struct{ name, columns string }{
+		{"map in set in map", "tomap({ contact_customer_accounts = toset([tomap(" + lookup + ")]) })"},
+		{"map in set in object", "{ contact_customer_accounts = toset([tomap(" + lookup + ")]) }"},
+		{"object in set in map", "tomap({ contact_customer_accounts = toset([" + lookup + "]) })"},
+		{"object in set in object", "{ contact_customer_accounts = toset([" + lookup + "]) }"},
+		// The validator recommends sets, but still accepts lists and tuples.
+		{"map in list in map", "tomap({ contact_customer_accounts = tolist([tomap(" + lookup + ")]) })"},
+		{"map in tuple in map", "tomap({ contact_customer_accounts = [tomap(" + lookup + ")] })"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			registerContactAndAccountCreateMocks(t)
+			resource.Test(t, resource.TestCase{
+				IsUnitTest:               true,
+				ProtoV6ProviderFactories: mocks.TestUnitTestProtoV6ProviderFactories,
+				Steps: []resource.TestStep{{
+					Config: relationshipColumnsConfig(tc.columns),
+					Check:  resource.TestCheckResourceAttr("powerplatform_data_record.account", "columns.contact_customer_accounts.#", "1"),
+				}},
+			})
+		})
+	}
+}
+
+func TestUnitDataRecordResource_RelationshipColumns_Empty(t *testing.T) {
+	for _, members := range []string{"toset([])", "var.members"} {
+		t.Run(members, func(t *testing.T) {
+			httpmock.Activate()
+			t.Cleanup(httpmock.DeactivateAndReset)
+			registerRemoveRelationshipItemMocks()
+			resource.Test(t, resource.TestCase{
+				IsUnitTest:               true,
+				ProtoV6ProviderFactories: mocks.TestUnitTestProtoV6ProviderFactories,
+				Steps: []resource.TestStep{{
+					Config: `
+						variable "members" {
+							type    = set(map(string))
+							default = []
+						}
+					` + relationshipColumnsConfig("tomap({ contact_customer_accounts = "+members+" })"),
+					Check: resource.TestCheckResourceAttr("powerplatform_data_record.account", "columns.contact_customer_accounts.#", "0"),
+				}},
+			})
+		})
+	}
+}
+
+func TestUnitDataRecordResource_RelationshipColumns_Drift(t *testing.T) {
+	registerContactAndAccountCreateMocks(t)
+	const address = "powerplatform_data_record.account"
+	const first = "00000000-0000-0000-0000-000000000010"
+	const second = "00000000-0000-0000-0000-000000000011"
+	const third = "00000000-0000-0000-0000-000000000012"
+	contacts := func(ids ...string) func() {
+		return func() {
+			rows := make([]map[string]string, 0, len(ids))
+			for _, id := range ids {
+				rows = append(rows, map[string]string{"contactid": id})
+			}
+			httpmock.RegisterResponder("GET", accountReadURL+"/contact_customer_accounts?$select=createdon",
+				httpmock.NewJsonResponderOrPanic(http.StatusOK, map[string]any{"value": rows}))
+		}
+	}
+	wantUpdate := resource.RefreshPlanChecks{
+		PostRefresh: []plancheck.PlanCheck{plancheck.ExpectResourceAction(address, plancheck.ResourceActionUpdate)},
+	}
+	resource.Test(t, resource.TestCase{
+		IsUnitTest:               true,
+		ProtoV6ProviderFactories: mocks.TestUnitTestProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				PreConfig: contacts(first, second),
+				Config: relationshipColumnsConfig(fmt.Sprintf(`tomap({
+					contact_customer_accounts = toset([
+						tomap({ table_logical_name = "contact", data_record_id = "%s" }),
+						tomap({ table_logical_name = "contact", data_record_id = "%s" })
+					])
+				})`, first, second)),
+			},
+			{
+				PreConfig:    contacts(second, first),
+				RefreshState: true,
+				RefreshPlanChecks: resource.RefreshPlanChecks{
+					PostRefresh: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+			},
+			{
+				PreConfig:          contacts(),
+				RefreshState:       true,
+				ExpectNonEmptyPlan: true,
+				Check:              resource.TestCheckResourceAttr(address, "columns.contact_customer_accounts.#", "0"),
+				RefreshPlanChecks:  wantUpdate,
+			},
+			{
+				PreConfig:          contacts(first, second, third),
+				RefreshState:       true,
+				ExpectNonEmptyPlan: true,
+				Check:              resource.TestCheckResourceAttr(address, "columns.contact_customer_accounts.#", "3"),
+				RefreshPlanChecks:  wantUpdate,
+			},
+		},
+	})
+}
+
 func TestUnitDataRecordResource_Validate_Create(t *testing.T) {
 	registerContactAndAccountCreateMocks(t)
 
